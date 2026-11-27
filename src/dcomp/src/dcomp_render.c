@@ -621,10 +621,12 @@ static void target_render(DTarget *t)
 #endif
     if (!t->hwnd || !ensure_rt(t)) { if (k <= 3) comp_log("render #%ld: no render target (hwnd %p)\n", k, (void *)t->hwnd); return; }
     EnterCriticalSection(&g_dc_lock);
-    dc_dev_lock(1);   /* after g_dc_lock (lock order); released once the frame is presented */
     { LARGE_INTEGER q0, q1, q2, q3, q4; memset(&g_pf, 0, sizeof g_pf); QueryPerformanceCounter(&q0);
     c->rendering++; c->dc_pending = 0; comp_tick(&c->o);
     QueryPerformanceCounter(&q1);
+    /* the device lock covers the D3D work only (draw .. Present), after g_dc_lock (lock order) and after comp_tick: callbacks run from the
+       tick can wait for the lifted compositor's thread, which needs this lock (Notepad 11 hung once its input ran on the UI thread) */
+    dc_dev_lock(1);
     DCB_BeginDraw(t->rt);
     draw_scene(t, t->rt, t->w, t->h);
     QueryPerformanceCounter(&q2);

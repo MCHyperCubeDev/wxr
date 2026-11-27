@@ -574,15 +574,24 @@ static void wxr_fix_titlebar(WxrMod_ *r) {
    PointerInputObserverWinRT::RuntimeClassInitialize asks during the input-site window's creation, before the attachment -> false ->
    input-thread mode, where Win10's composition input sinks deliver WM_POINTER to the input thread (no Win7 equivalent; clicks were
    ignored, only the wheel worked). True = UI-thread mode: the observer emulates mouse-in-pointer from the legacy mouse messages that
-   wxrinput.inc forwards to the input site. Applied only on an exact prologue match. */
+   wxrinput.inc forwards to the input site. Applied only on an exact prologue match, per build (RVAs from Microsoft's public PDBs):
+     WinUI Gallery's WinAppSDK (2.5 experimental, PDB 7E317994...): 0x216D0
+     Windows App Runtime 2.7 (Notepad 11, Paint 11; PDB 79015684...): 0x1CB00 - Notepad's menus, tabs and toolbar ignored clicks
+   Windows App Runtime 1.8 (App Installer) has no such method; its input-thread choice is made elsewhere (not handled yet). */
 static void wxr_fix_winui_input(WxrMod_ *r) {
-  static const BYTE pro[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48, 0x8B, 0xD9, 0xE8, 0x8D, 0xD7, 0xFF, 0xFF, 0x84 };
+  static const BYTE pro_gallery[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48, 0x8B, 0xD9, 0xE8, 0x8D, 0xD7, 0xFF, 0xFF, 0x84 };
+  static const BYTE pro_war27[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0x82, 0x14, 0x00, 0x00, 0x84, 0xC0, 0x74, 0x4B };
+  static const struct { DWORD rva; const BYTE *pro; DWORD len; const char *what; } builds[] = {
+    { 0x216D0, pro_gallery, sizeof pro_gallery, "WinUI Gallery build" }, { 0x1CB00, pro_war27, sizeof pro_war27, "Windows App Runtime 2.7" } };
   static const BYTE ret1[] = { 0xB0, 0x01, 0xC3 };   /* mov al, 1; ret */
-  BYTE *f = r->base + 0x216D0; DWORD old;
-  if (r->size < 0x21700 || memcmp(f, pro, sizeof pro)) { slog("[ldr] Microsoft.UI.Input: unknown build, pointer input stays on the input thread (clicks will not work)"); return; }
-  if (!VirtualProtect(f, sizeof ret1, PAGE_EXECUTE_READWRITE, &old)) return;
-  memcpy(f, ret1, sizeof ret1); VirtualProtect(f, sizeof ret1, old, &old); FlushInstructionCache(GetCurrentProcess(), f, sizeof ret1);
-  slog("[ldr] Microsoft.UI.Input: IsPointerInputOnUIThread -> true (mouse input emulated on the UI thread)"); }
+  unsigned i; DWORD old;
+  for (i = 0; i < sizeof builds / sizeof builds[0]; i++) {
+    BYTE *f = r->base + builds[i].rva;
+    if (r->size < builds[i].rva + 0x40 || memcmp(f, builds[i].pro, builds[i].len)) continue;
+    if (!VirtualProtect(f, sizeof ret1, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(f, ret1, sizeof ret1); VirtualProtect(f, sizeof ret1, old, &old); FlushInstructionCache(GetCurrentProcess(), f, sizeof ret1);
+    slog("[ldr] Microsoft.UI.Input (%s): IsPointerInputOnUIThread -> true (mouse input emulated on the UI thread)", builds[i].what); return; }
+  slog("[ldr] Microsoft.UI.Input: unknown build, pointer input stays on the input thread (clicks will not work)"); }
 /* module fixups that used to be file patches or fixed-address code elsewhere */
 static void wxr_fixups(WxrMod_ *r) {
   const WCHAR *n = r->path, *p; for (p = r->path; *p; p++) if (*p == L'\\' || *p == L'/') n = p + 1;

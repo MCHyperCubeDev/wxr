@@ -97,8 +97,7 @@ void dc_dev_lock(int on)
         DcDev *d = dc_dev(); void *m = NULL;
         /* only alongside the lifted compositor (WinUI 3). With UWP XAML (Calculator) XAML's render thread holds the device lock inside D2D
            while it calls into dcomp (g_dc_lock): a frame lock there deadlocked the UI thread against it. */
-        if (!GetModuleHandleW(L"dwmcorei.dll")) d = NULL;
-        if (d && d->d3d && SUCCEEDED(ID3D11Device_QueryInterface(d->d3d, &iid_mt, &m)) && m) {
+        if (!GetModuleHandleW(L"dwmcorei.dll")) d = NULL;        if (d && d->d3d && SUCCEEDED(ID3D11Device_QueryInterface(d->d3d, &iid_mt, &m)) && m) {
             if (((BOOL (STDMETHODCALLTYPE *)(void *))(*(void ***)m)[6])(m)) mt = m;   /* GetMultithreadProtected: only when protected */
             else ((IUnknown *)m)->lpVtbl->Release((IUnknown *)m); }
         comp_log("frame lock: %s\n", mt ? "device lock held across each frame" : "none (not a WinUI 3 process, or the device is not multithread-protected)");
