@@ -1,5 +1,7 @@
 /* rt_extra.c - interfaces of stand-in factories that are not in the winmd (COM interop interfaces), hand-written.
- *   SystemMediaTransportControls: ISystemMediaTransportControlsInterop::GetForWindow (Media Player asks for it at startup). */
+ *   <Class>Interop::GetForWindow(HWND, REFIID, void **), the desktop-app form of GetForCurrentView: one stand-in object per class.
+ *     SystemMediaTransportControls (Media Player asks at startup), UserActivityRequestManager (Notepad 11: an unanswered
+ *     IUserActivityRequestManagerInterop was an E_NOINTERFACE exception that ended the app when its first-run dialog closed). */
 #include "rt_core.h"
 #include <stdlib.h>
 
@@ -8,17 +10,16 @@ int rt_class_index(const WCHAR *name)
     int i; for (i = 0; i < g_nrtclass; i++) if (!lstrcmpW(g_rtclass[i].name, name)) return i; return -1;
 }
 
-static const GUID IID_SmtcInterop = { 0xddb0472d, 0xc911, 0x4a1f, { 0x86, 0xd9, 0xdc, 0x3d, 0x71, 0xa9, 0x5f, 0x5a } };
 static const GUID IID_IUnknown_x = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
 static const GUID IID_IInspectable_x = { 0xaf86e2e0, 0xb12d, 0x4c6a, { 0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90 } };
 
-/* one SMTC per process: the app may ask more than once (GetForWindow on the same window gives the same object in Win10) */
-static void *g_smtc;
-
+/* an interop factory object: its vtable pointer first, then which class it hands out. One object per class and process (GetForWindow on
+   the same window gives the same object in Win10; the apps ask more than once). */
+typedef struct { const void *const *vt; const WCHAR *cls; GUID iid; void *obj; } Interop;
 static HRESULT STDMETHODCALLTYPE si_QI(void *This, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (IsEqualGUID(iid, &IID_IUnknown_x) || IsEqualGUID(iid, &IID_IInspectable_x) || IsEqualGUID(iid, &IID_SmtcInterop)) { *out = This; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IUnknown_x) || IsEqualGUID(iid, &IID_IInspectable_x) || IsEqualGUID(iid, &((Interop *)This)->iid)) { *out = This; return S_OK; }
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG STDMETHODCALLTYPE si_AddRef(void *This) { (void)This; return 2; }     /* static object */
@@ -29,19 +30,24 @@ static HRESULT STDMETHODCALLTYPE si_GetTrust(void *This, int *lv) { (void)This; 
 static HRESULT STDMETHODCALLTYPE si_GetForWindow(void *This, HWND wnd, REFIID iid, void **out)
 {
     typedef HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
-    int cls = rt_class_index(L"Windows.Media.SystemMediaTransportControls"); (void)This;
+    Interop *t = (Interop *)This; int cls = rt_class_index(t->cls);
     if (!out) return E_POINTER; *out = NULL;
-    rt_log("SystemMediaTransportControls.GetForWindow(%p) (stand-in)", (void *)wnd);
+    rt_log("%ls.GetForWindow(%p) (stand-in)", t->cls, (void *)wnd);
     if (cls < 0) return E_NOTIMPL;
-    if (!g_smtc) { void *o = rt_new_object(cls, NULL); if (!o) return E_OUTOFMEMORY; if (InterlockedCompareExchangePointer(&g_smtc, o, NULL)) rt_Release(o); }
-    return (*(QI *)*(void ***)g_smtc)(g_smtc, iid, out);
+    if (!t->obj) { void *o = rt_new_object(cls, NULL); if (!o) return E_OUTOFMEMORY; if (InterlockedCompareExchangePointer(&t->obj, o, NULL)) rt_Release(o); }
+    return (*(QI *)*(void ***)t->obj)(t->obj, iid, out);
 }
 static const void *const si_vt[] = { (void *)si_QI, (void *)si_AddRef, (void *)si_Release, (void *)si_GetIids, (void *)si_GetName, (void *)si_GetTrust, (void *)si_GetForWindow };
-static const void *const *si_obj = si_vt;
+static Interop g_interop[] = {
+    { si_vt, L"Windows.Media.SystemMediaTransportControls",                         { 0xddb0472d, 0xc911, 0x4a1f, { 0x86, 0xd9, 0xdc, 0x3d, 0x71, 0xa9, 0x5f, 0x5a } }, NULL },   /* ISystemMediaTransportControlsInterop */
+    { si_vt, L"Windows.ApplicationModel.UserActivities.UserActivityRequestManager", { 0xdd69f876, 0x9699, 0x4715, { 0x90, 0x95, 0xe3, 0x7e, 0xa3, 0x0d, 0xfa, 0x1b } }, NULL },   /* IUserActivityRequestManagerInterop */
+};
 
 HRESULT rt_extra_factory_qi(const WCHAR *cls, REFIID iid, void **out)
 {
-    if (!lstrcmpW(cls, L"Windows.Media.SystemMediaTransportControls") && IsEqualGUID(iid, &IID_SmtcInterop)) { *out = (void *)&si_obj; return S_OK; }
+    unsigned i;
+    for (i = 0; i < sizeof g_interop / sizeof g_interop[0]; i++)
+        if (!lstrcmpW(cls, g_interop[i].cls) && IsEqualGUID(iid, &g_interop[i].iid)) { *out = (void *)&g_interop[i]; return S_OK; }
     return E_NOINTERFACE;
 }
 

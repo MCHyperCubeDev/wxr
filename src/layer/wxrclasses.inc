@@ -38,6 +38,9 @@ static const struct { GUID clsid; const WCHAR *dll; int prefer; } g_comcls[] = {
   /* CLSID_PropertyKeyStore (Win10-only; PSCreatePropertyKeyStore / windows.storage CItemCollection::_CreateDefProjectionKeyStore):
      not in Win7's registry -> REGDB_E_CLASSNOTREG -> folder queries failed */
   { {0x7EC8C678, 0xDB97, 0x4C70, {0x8C, 0x09, 0x06, 0x5B, 0xA4, 0xAB, 0x60, 0xE7}}, L"propsys.dll" },
+  /* CLSID_SpellCheckerFactory: Win10's in-process MsSpellCheckingFacility.dll. Win7 with IE11 registers the class as IE11's local server
+     with no proxy for ISpellCheckerFactory -> E_NOINTERFACE, and Notepad 11 terminated on it (its RichEdit wants a spell checker) */
+  { {0x7AB36653, 0x1796, 0x484B, {0xBD, 0xFA, 0xE7, 0x4F, 0x1D, 0xB7, 0xC1, 0xDC}}, L"MsSpellCheckingFacility.dll", 1 },
   /* "Property System Both Class Factory" (ICreateObject): Win10 propsys CreateObjectWithCachedFactory creates its classes through it
      (MTA path). Win7 registers it to Win7 propsys, which does not know the Win10 classes (PropertyKeyStore) -> CLASSNOTREG */
   { {0x76765B11, 0x3F95, 0x4AF2, {0xAC, 0x9D, 0xEA, 0x55, 0xD8, 0x99, 0x4F, 0x1A}}, L"propsys.dll", 1 },

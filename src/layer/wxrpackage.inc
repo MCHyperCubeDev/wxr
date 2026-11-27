@@ -66,8 +66,16 @@ static void pkg_load(void) {
   WCHAR mp[MAX_PATH], exe[MAX_PATH], *sl, dir[MAX_PATH]; char *buf, a[400], *ap, *dep; int i;
   if (g_pkg_tried) return; if (InterlockedExchange(&g_pkg_busy, 1)) { while (!g_pkg_tried) Sleep(1); return; }
   GetModuleFileNameW(NULL, exe, MAX_PATH); wcscpy(dir, exe); sl = wcsrchr(dir, L'\\'); if (sl) *sl = 0;
-  if (GetEnvironmentVariableW(L"WXR_PACKAGE_MANIFEST", mp, MAX_PATH) == 0) _snwprintf(mp, MAX_PATH, L"%ls\\AppxManifest.xml", dir);
-  buf = read_text(mp);
+  if (GetEnvironmentVariableW(L"WXR_PACKAGE_MANIFEST", mp, MAX_PATH)) buf = read_text(mp);
+  else {   /* the manifest is at the package root, which may be above the exe (Notepad\Notepad.exe, PaintApp\mspaint.exe): look upwards,
+              never past a WindowsApps folder (the package store) */
+    WCHAR up[MAX_PATH]; int lv; wcscpy(up, dir); buf = NULL;
+    for (lv = 0; lv < 4; lv++) {
+      _snwprintf(mp, MAX_PATH, L"%ls\\AppxManifest.xml", up);
+      if (GetFileAttributesW(mp) != INVALID_FILE_ATTRIBUTES) { buf = read_text(mp); break; }
+      sl = wcsrchr(up, L'\\'); if (!sl || !_wcsicmp(sl + 1, L"WindowsApps")) break; *sl = 0;
+      sl = wcsrchr(up, L'\\'); if (!sl || !_wcsicmp(sl + 1, L"WindowsApps")) break; }
+    if (!buf) _snwprintf(mp, MAX_PATH, L"%ls\\AppxManifest.xml", dir); }
   if (buf && ent_from_manifest(&g_ent[0], buf, dir)) {
     /* the head package path is the manifest's folder */
     wcscpy(g_ent[0].path, mp); sl = wcsrchr(g_ent[0].path, L'\\'); if (sl) *sl = 0; g_nent = 1;

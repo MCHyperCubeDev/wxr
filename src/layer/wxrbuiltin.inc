@@ -150,9 +150,16 @@ static HRESULT get_factory(void *hs, void **f) {
     HRESULT h2 = try_dll(i, hs, f); slog("[act] %ls -> dcomp (not in catalog) 0x%08lX", cls, (unsigned long)h2); if (SUCCEEDED(h2) && *f) return h2; break; }
   return hr;
 }
+/* RoGetActivationFactory on a thread outside COM, with no MTA in the process, is CO_E_NOTINITIALIZED in Win10's combase (KxCom answers
+   S_OK). C++/WinRT relies on that answer: it calls CoIncrementMTAUsage and retries, so the thread joins the implicit MTA. Notepad 11 reads
+   ApplicationData.Current from a static initializer, before main initializes COM: with KxCom's S_OK no MTA was ever created, and
+   CoreApplication (twinapi.appcore CreateInternal, which needs an apartment) failed -> ERROR_ENVVAR_NOT_FOUND -> the app quit. */
 __declspec(dllexport) HRESULT WINAPI RoGetActivationFactory(void *hs, const GUID *iid, void **out) {
-  void *f = NULL; HRESULT hr; PRoGet h;
+  void *f = NULL; HRESULT hr; PRoGet h; APTTYPE at; APTTYPEQUALIFIER aq;
   if (!out) return E_INVALIDARG; *out = NULL;
+  if (CoGetApartmentType(&at, &aq) == CO_E_NOTINITIALIZED) {
+    static volatile LONG nl; if (InterlockedIncrement(&nl) <= 4) slog("[act] %ls: thread outside COM and no MTA -> CO_E_NOTINITIALIZED (as Windows)", hs && hs_init() ? p_raw(hs, NULL) : L"?");
+    return CO_E_NOTINITIALIZED; }
   hr = get_factory(hs, &f);
   { static int trace = -1; if (trace < 0) trace = GetEnvironmentVariableA("WXR_LOGACT", NULL, 0) ? 1 : 0; if (trace) { char gs[48]; guid_str(iid, gs); slog("[rgaf] %ls %s -> factory 0x%08lX", p_raw(hs, NULL), gs, (unsigned long)hr); } }
   if (SUCCEEDED(hr) && f) { void **vt = *(void ***)f; HRESULT (WINAPI *qi)(void *, const GUID *, void **) = (void *)vt[0]; ULONG (WINAPI *rel)(void *) = (void *)vt[2]; hr = qi(f, iid, out); rel(f); if (FAILED(hr)) { char gs[48]; guid_str(iid, gs); slog("[act] %ls: factory QI %s -> 0x%08lX", p_raw(hs, NULL), gs, (unsigned long)hr); }
@@ -165,6 +172,19 @@ __declspec(dllexport) HRESULT WINAPI RoGetActivationFactory(void *hs, const GUID
     if (hr == E_NOINTERFACE) hr = REGDB_E_CLASSNOTREG;   /* Win7's combase answers E_NOINTERFACE for WinRT classes it does not know; Windows says class-not-registered */
     return hr; }
   return REGDB_E_CLASSNOTREG;
+}
+/* CoIncrementMTAUsage: KxCom's starts a thread that enters the MTA and returns before that thread has done so; Windows' returns with the
+   MTA in place. C++/WinRT retries its activation right after the call, so with KxCom's the retry raced the thread and still got
+   CO_E_NOTINITIALIZED (Notepad 11 quit at startup). KxCom's call, then a wait until this thread sees the implicit MTA; the cookie stays
+   KxCom's, so its CoDecrementMTAUsage still matches. */
+__declspec(dllexport) HRESULT WINAPI CoIncrementMTAUsage(void **cookie) {
+  typedef HRESULT (WINAPI *F)(void **); static F f; HRESULT hr; APTTYPE at; APTTYPEQUALIFIER aq; int i;
+  if (!f) f = (F)GetProcAddress(LoadLibraryA("kxcom.dll"), "CoIncrementMTAUsage");
+  if (!f) return E_NOTIMPL;
+  hr = f(cookie); if (FAILED(hr)) return hr;
+  for (i = 0; i < 500 && CoGetApartmentType(&at, &aq) == CO_E_NOTINITIALIZED; i++) Sleep(1);
+  if (i) { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 4) slog("[com] CoIncrementMTAUsage: the MTA was ready after %d ms", i); }
+  return hr;
 }
 __declspec(dllexport) HRESULT WINAPI RoActivateInstance(void *hs, void **inst) {
   void *f = NULL; HRESULT hr; if (!inst) return E_INVALIDARG; *inst = NULL;

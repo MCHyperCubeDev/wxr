@@ -18,6 +18,7 @@
 \Windows\System32\dcomp.dll
 \Windows\System32\directmanipulation.dll
 \Windows\System32\DWrite.dll
+\Windows\System32\dxcore.dll
 \Windows\System32\globinputhost.dll
 \Windows\System32\icu.dll
 \Windows\System32\icuin.dll
@@ -37,6 +38,8 @@
 \Windows\System32\msauddecmft.dll
 \Windows\System32\msflacdecoder.dll
 \Windows\System32\msftedit.dll
+\Windows\System32\MsSpellCheckingFacility.dll
+\Windows\System32\MTFSpellcheckDS.dll
 \Windows\System32\msvcp_win.dll
 \Windows\System32\msvcp110_win.dll
 \Windows\System32\msxml6.dll
@@ -93,6 +96,7 @@
 \Windows\System32\en-US\mfmp4srcsnk.dll.mui
 \Windows\System32\en-US\mfplat.dll.mui
 \Windows\System32\en-US\msftedit.dll.mui
+\Windows\System32\en-US\MsSpellCheckingFacility.dll.mui
 \Windows\System32\en-US\ninput.dll.mui
 \Windows\System32\en-US\propsys.dll.mui
 \Windows\System32\en-US\rtworkq.dll.mui

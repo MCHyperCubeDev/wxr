@@ -227,22 +227,30 @@ static void WINAPI cv_hook(void *ctx, void *view, const float *col, const RECT *
     dx_release_real(tex); }
   else VCALL(ctx, 50, void (WINAPI *)(void *, void *, const float *))(ctx, rtv, col);   /* not a plain 2D texture: whole view (Win7's behaviour) */
   if (dev) dx_release_real(dev); if (res) dx_release_real(res); dx_release_real(rtv); }
-static void dx_hook_clearview_ctx(void *ctx) {
-  static void *done[8]; static LONG nd; static CRITICAL_SECTION cs; static LONG init; BYTE *fn; int i; DWORD old; BYTE jmp[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
-  if (!ctx) return;
+/* ID3D11DeviceContext1::UpdateSubresource1 (slot 116) with CopyFlags (D3D11_COPY_NO_OVERWRITE / DISCARD) is Win8+ driver work: Win7's
+   runtime passes them to a WDDM 1.1 driver, and the NVIDIA driver wrote through a null pointer (Notepad 11: WinUI 3's lifted compositor,
+   dwmcorei, uploads texture rows with NO_OVERWRITE). The flags are hints: dropped, and the update goes through the D3D 11.0 call (slot 48). */
+static void WINAPI upd1_hook(void *ctx, void *dst, UINT sub, const void *box, const void *src, UINT rp, UINT dp, UINT flags) {
+  (void)flags; VCALL(ctx, 48, void (WINAPI *)(void *, void *, UINT, const void *, const void *, UINT, UINT))(ctx, dst, sub, box, src, rp, dp); }
+/* replaces a d3d11 implementation function with a jump to hook (every per-object vtable variant points at the same function) */
+static void dx_patch_impl(BYTE *fn, void *hook, const char *what) {
+  static void *done[16]; static LONG nd; static CRITICAL_SECTION cs; static LONG init; int i; DWORD old; BYTE jmp[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+  if (!fn || fn == (BYTE *)hook) return;
   if (InterlockedCompareExchange(&init, 1, 0) == 0) { InitializeCriticalSection(&cs); InterlockedExchange(&init, 2); } while (init != 2) Sleep(0);
-  fn = (BYTE *)(*(void ***)ctx)[132]; if (!fn || fn == (BYTE *)cv_hook) return;
   EnterCriticalSection(&cs);
   for (i = 0; i < nd; i++) if (done[i] == fn) { LeaveCriticalSection(&cs); return; }
-  if (nd < 8 && !(fn[0] == 0x48 && fn[1] == 0xB8 && fn[10] == 0xFF && fn[11] == 0xE0) && VirtualProtect(fn, 12, PAGE_EXECUTE_READWRITE, &old)) {
-    void *h = (void *)cv_hook; memcpy(jmp + 2, &h, 8); memcpy(fn, jmp, 12); VirtualProtect(fn, 12, old, &old); FlushInstructionCache(GetCurrentProcess(), fn, 12);
+  if (nd < 16 && !(fn[0] == 0x48 && fn[1] == 0xB8 && fn[10] == 0xFF && fn[11] == 0xE0) && VirtualProtect(fn, 12, PAGE_EXECUTE_READWRITE, &old)) {
+    memcpy(jmp + 2, &hook, 8); memcpy(fn, jmp, 12); VirtualProtect(fn, 12, old, &old); FlushInstructionCache(GetCurrentProcess(), fn, 12);
     done[nd++] = fn; { HMODULE m = NULL; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)fn, &m);
-      slog("[dx] ClearView implementation %p (module+0x%llx) patched: rectangles emulated on every context", fn, (unsigned long long)(fn - (BYTE *)m)); } }
+      slog("[dx] %s implementation %p (module+0x%llx) patched", what, fn, (unsigned long long)(fn - (BYTE *)m)); } }
   LeaveCriticalSection(&cs); }
+static void dx_hook_clearview_ctx(void *ctx) {
+  void **vt; if (!ctx) return; vt = *(void ***)ctx;
+  dx_patch_impl((BYTE *)vt[132], (void *)cv_hook, "ClearView (rectangles emulated on every context)");
+  if (vt[116] != vt[48]) dx_patch_impl((BYTE *)vt[116], (void *)upd1_hook, "UpdateSubresource1 (copy flags dropped)"); }
 /* a context state's vtable variant: swap the new state in briefly, patch its ClearView, swap back */
 static void dx_hook_clearview_state(void *dev, void *state) {
-  void *ctx = NULL, *prev = NULL; if (!dev || !state) return;
-  VCALL(dev, 40, void (WINAPI *)(void *, void **))(dev, &ctx); if (!ctx) return;   /* ID3D11Device::GetImmediateContext (real) */
+  void *ctx = NULL, *prev = NULL; if (!dev || !state) return;  VCALL(dev, 40, void (WINAPI *)(void *, void **))(dev, &ctx); if (!ctx) return;   /* ID3D11Device::GetImmediateContext (real) */
   dx_hook_clearview_ctx(ctx);
   VCALL(ctx, 131, void (WINAPI *)(void *, void *, void **))(ctx, state, &prev);       /* ID3D11DeviceContext1::SwapDeviceContextState */
   dx_hook_clearview_ctx(ctx);
@@ -650,14 +658,86 @@ static HRESULT WINAPI sc1_hook(void *f, void *dev, HWND h, const UINT *d, const 
   hr = g_sc1_real(f, dev, h, in, fs, out, sc);
   slog("[dx] CreateSwapChainForHwnd(%p, %ux%u fmt %u buffers %u scaling %u effect %u->%u flags 0x%x->0x%x) -> 0x%08lX", (void *)h, d ? d[0] : 0, d ? d[1] : 0, d ? d[2] : 0, d ? d[7] : 0,
        d ? d[8] : 0, d ? d[9] : 0, in ? in[9] : 0, d ? d[11] : 0, in ? in[11] : 0, (unsigned long)hr); return hr; }
+/* CreateSwapChainForComposition (slot 24): Win7's IDXGIFactory2 has it but always answers DXGI_ERROR_UNSUPPORTED (no DirectComposition
+   swap chains). Paint 11's canvas (D2DSwapChainPanel) threw on that, re-created its device inside the catch block and recursed until the
+   main thread's stack overflowed. Refused, the swap chain is made for a hidden window of its own instead (same size and format, blt model
+   through sc1_hook): a real IDXGISwapChain1 the app can render into and present. */
+typedef HRESULT (WINAPI *PSC2_)(void *, void *, const UINT *, void *, void **);
+static PSC2_ g_sc2_real;
+/* the stand-in as IDXGISwapChain2/3/4 (Win8.1+; composition swap chains are used through them: Paint's canvas QIs IDXGISwapChain2 for
+   SetMatrixTransform and the frame-latency waitable object). Slots 0-28 (IDXGISwapChain1) go to Win7's swap chain; the rest is kept here. */
+typedef struct ScT { const void *const *vt; void *real; LONG ref; HWND wnd; UINT srcw, srch, latency; float mtx[6]; } ScT;   /* real at +8 (thunks) */
+static const GUID IID_DXGISwapChain_  = {0x310d36a0, 0xd2e7, 0x4c0a, {0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a}};
+static const GUID IID_DXGISwapChain1_ = {0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa}};
+static const GUID IID_DXGISwapChain2_ = {0xa8be2ac4, 0x199f, 0x4946, {0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7}};
+static const GUID IID_DXGISwapChain3_ = {0x94d99bdb, 0xf1f8, 0x4ab0, {0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1}};
+static const GUID IID_DXGISwapChain4_ = {0x3d585d5a, 0xbd4a, 0x489e, {0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb}};
+static const GUID IID_DXGIObject_     = {0xaec22fb8, 0x76f3, 0x4639, {0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e}};
+static const GUID IID_DXGIDevSubObj_  = {0x3d3e0379, 0xf9de, 0x4d58, {0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6}};
+static HRESULT WINAPI sct_qi(ScT *t, REFIID r, void **o) {
+  if (!o) return E_POINTER;
+  static const GUID unk = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+  if (IsEqualGUID(r, &unk) || IsEqualGUID(r, &IID_DXGIObject_) || IsEqualGUID(r, &IID_DXGIDevSubObj_) || IsEqualGUID(r, &IID_DXGISwapChain_) ||
+      IsEqualGUID(r, &IID_DXGISwapChain1_) || IsEqualGUID(r, &IID_DXGISwapChain2_) || IsEqualGUID(r, &IID_DXGISwapChain3_) || IsEqualGUID(r, &IID_DXGISwapChain4_)) {
+    InterlockedIncrement(&t->ref); *o = t; return S_OK; }
+  /* {7652C85A}: a private DXGI swap-chain interface Win7's dxgi also answers, with another layout - dcompi (the lifted compositor,
+     SwapChainPanel) called into it and crashed in dxgi */
+  { static const GUID priv = {0x7652c85a, 0x0df5, 0x4567, {0xbc, 0xdd, 0x81, 0x76, 0xa3, 0x32, 0xb9, 0x9b}};
+    if (IsEqualGUID(r, &priv)) { *o = NULL; slog("[dx] composition stand-in QI {7652C85A} (private) -> E_NOINTERFACE (caller %p)", __builtin_return_address(0)); return E_NOINTERFACE; } }
+  { HRESULT hr = VCALL(t->real, 0, PQI_)(t->real, r, o); char g[48]; guid_str(r, g); slog("[dx] composition stand-in QI %s -> 0x%08lX (caller %p)", g, (unsigned long)hr, __builtin_return_address(0)); return hr; } }
+static ULONG WINAPI sct_ar(ScT *t) { return (ULONG)InterlockedIncrement(&t->ref); }
+static ULONG WINAPI sct_rl(ScT *t) { LONG n = InterlockedDecrement(&t->ref);
+  if (!n) { dx_release_real(t->real); if (t->wnd) PostMessageW(t->wnd, WM_CLOSE, 0, 0); HeapFree(GetProcessHeap(), 0, t); } return (ULONG)n; }
+static HRESULT WINAPI sct_set_src(ScT *t, UINT w, UINT h) { if (!w || !h) return E_INVALIDARG; t->srcw = w; t->srch = h; return S_OK; }
+static HRESULT WINAPI sct_get_src(ScT *t, UINT *w, UINT *h) { if (!w || !h) return E_INVALIDARG; *w = t->srcw; *h = t->srch; return S_OK; }
+static HRESULT WINAPI sct_set_lat(ScT *t, UINT n) { if (!n || n > 16) return E_INVALIDARG; t->latency = n; return S_OK; }
+static HRESULT WINAPI sct_get_lat(ScT *t, UINT *n) { if (!n) return E_INVALIDARG; *n = t->latency; return S_OK; }
+static HANDLE WINAPI sct_waitable(ScT *t) { (void)t; return CreateEventW(NULL, TRUE, TRUE, NULL); }   /* blt presents never block: always signaled; the caller closes it */
+static HRESULT WINAPI sct_set_mtx(ScT *t, const float *m) { if (!m) return E_INVALIDARG; memcpy(t->mtx, m, sizeof t->mtx); return S_OK; }
+static HRESULT WINAPI sct_get_mtx(ScT *t, float *m) { if (!m) return E_INVALIDARG; memcpy(m, t->mtx, sizeof t->mtx); return S_OK; }
+static UINT WINAPI sct_bb_index(ScT *t) { (void)t; return 0; }   /* blt model: buffer 0 is always the one drawn into */
+static HRESULT WINAPI sct_check_cs(ScT *t, UINT cs, UINT *flags) { (void)t; if (!flags) return E_INVALIDARG; *flags = cs == 0 ? 1 : 0; return S_OK; }   /* RGB_FULL_G22_NONE_P709 only */
+static HRESULT WINAPI sct_set_cs(ScT *t, UINT cs) { (void)t; return cs == 0 ? S_OK : 0x887A0004; }
+static HRESULT WINAPI sct_resize1(ScT *t, UINT n, UINT w, UINT h, UINT fmt, UINT flags, const UINT *mask, IUnknown *const *queues) {
+  HRESULT hr; (void)mask; (void)queues;
+  hr = VCALL(t->real, 13, HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT))(t->real, n, w, h, fmt, flags & ~0x840u);   /* ResizeBuffers */
+  if (SUCCEEDED(hr) && w && h) { t->srcw = w; t->srch = h; } return hr; }
+static HRESULT WINAPI sct_hdr(ScT *t, UINT type, UINT size, void *data) { (void)t; (void)size; (void)data; return type == 0 ? S_OK : 0x887A0004; }
+static const void *g_sct_vt[41];
+static HRESULT sct_wrap(void *real, HWND wnd, UINT w, UINT h, void **o) {
+  static LONG init; ScT *t; int k;
+  if (!InterlockedCompareExchange(&init, 1, 0)) {
+    for (k = 3; k < 29; k++) g_sct_vt[k] = dxfwd_tab[k];
+    g_sct_vt[0] = (void *)sct_qi; g_sct_vt[1] = (void *)sct_ar; g_sct_vt[2] = (void *)sct_rl;
+    g_sct_vt[29] = (void *)sct_set_src; g_sct_vt[30] = (void *)sct_get_src; g_sct_vt[31] = (void *)sct_set_lat; g_sct_vt[32] = (void *)sct_get_lat;
+    g_sct_vt[33] = (void *)sct_waitable; g_sct_vt[34] = (void *)sct_set_mtx; g_sct_vt[35] = (void *)sct_get_mtx;
+    g_sct_vt[36] = (void *)sct_bb_index; g_sct_vt[37] = (void *)sct_check_cs; g_sct_vt[38] = (void *)sct_set_cs; g_sct_vt[39] = (void *)sct_resize1;
+    g_sct_vt[40] = (void *)sct_hdr; InterlockedExchange(&init, 2); }
+  while (init != 2) Sleep(0);
+  t = (ScT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *t); if (!t) { dx_release_real(real); return E_OUTOFMEMORY; }
+  t->vt = g_sct_vt; t->real = real; t->ref = 1; t->wnd = wnd; t->srcw = w; t->srch = h; t->latency = 1; t->mtx[0] = 1.0f; t->mtx[3] = 1.0f;
+  *o = t; return S_OK; }
+static HWND dx_comp_window(UINT w, UINT h) {
+  static ATOM cls; HINSTANCE hi = GetModuleHandleW(NULL);
+  if (!cls) { WNDCLASSW wc; memset(&wc, 0, sizeof wc); wc.lpfnWndProc = DefWindowProcW; wc.hInstance = hi; wc.lpszClassName = L"WxrCompositionSwapChain"; cls = RegisterClassW(&wc); }
+  return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"WxrCompositionSwapChain", L"", WS_POPUP, 0, 0, w ? (int)w : 1, h ? (int)h : 1, NULL, NULL, hi, NULL); }
+static HRESULT WINAPI sc2_hook(void *f, void *dev, const UINT *d, void *out, void **sc) {
+  HRESULT hr = g_sc2_real(f, dev, d, out, sc); UINT tmp[12]; HWND w;
+  if (hr != (HRESULT)0x887A0004 || !d || !sc) return hr;
+  memcpy(tmp, d, sizeof tmp); tmp[10] = 0;   /* AlphaMode: window swap chains take UNSPECIFIED only */
+  if (!(w = dx_comp_window(d[0], d[1]))) { slog("[dx] CreateSwapChainForComposition: no window for the stand-in (%lu)", GetLastError()); return hr; }
+  hr = sc1_hook(f, dev, w, tmp, NULL, out, sc);
+  if (SUCCEEDED(hr)) { void *real = *sc; *sc = NULL; hr = sct_wrap(real, w, d[0], d[1], sc); }
+  slog("[dx] CreateSwapChainForComposition(%ux%u fmt %u alpha %u): Win7 refuses; stand-in on hidden window %p -> 0x%08lX", d[0], d[1], d[2], d[10], (void *)w, (unsigned long)hr);
+  if (FAILED(hr)) DestroyWindow(w); return hr; }
 static void dx_patch_sc(void *anyfactory) {
   void *f2 = NULL, **vt; DWORD old; static LONG done;
   if (!anyfactory || done) return;
   if (FAILED(VCALL(anyfactory, 0, PQI_)(anyfactory, &IID_DXGIFactory2_, &f2)) || !f2) return;
   vt = *(void ***)f2;
-  if (vt[10] != (void *)sc0_hook && VirtualProtect(&vt[10], 6 * sizeof(void *), PAGE_READWRITE, &old)) {
-    g_sc0_real = (PSC0_)vt[10]; g_sc1_real = (PSC1_)vt[15]; vt[10] = (void *)sc0_hook; vt[15] = (void *)sc1_hook;
-    VirtualProtect(&vt[10], 6 * sizeof(void *), old, &old); InterlockedExchange(&done, 1); slog("[dx] Win7 factory swap-chain creators patched (vtable %p)", (void *)vt); }
+  if (vt[10] != (void *)sc0_hook && VirtualProtect(&vt[10], 15 * sizeof(void *), PAGE_READWRITE, &old)) {
+    g_sc0_real = (PSC0_)vt[10]; g_sc1_real = (PSC1_)vt[15]; g_sc2_real = (PSC2_)vt[24]; vt[10] = (void *)sc0_hook; vt[15] = (void *)sc1_hook; vt[24] = (void *)sc2_hook;
+    VirtualProtect(&vt[10], 15 * sizeof(void *), old, &old); InterlockedExchange(&done, 1); slog("[dx] Win7 factory swap-chain creators patched (vtable %p)", (void *)vt); }
   dx_release_real(f2); }
 static HRESULT dx_factory(UINT flags, REFIID riid, void **o, int ver) {
   typedef HRESULT (WINAPI *F1)(REFIID, void **); static F1 f1; HRESULT hr; void *real = NULL; (void)flags;
@@ -786,6 +866,14 @@ __declspec(dllexport) HRESULT WINAPI D3D11CreateDevice(void *adapter, int type, 
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)__builtin_return_address(0), &cm) && GetModuleFileNameW(cm, mp, MAX_PATH)
         && (b = wcsrchr(mp, L'\\')) && !lstrcmpiW(b + 1, L"dwmcorei.dll")) flags &= ~1u; }
   hr = f(adapter, type, sw, flags, levels, nlev, sdk, dev, lvl, ctx);
+  /* multithread protection (the runtime locks the device around each immediate-context call) on every device that may be used from
+     more than one thread: dcomp renders and flushes the lifted compositor's device from the UI thread while dwmcorei works on it from
+     its own thread (above), and Notepad 11 crashed inside the NVIDIA driver from either side (null-based writes, intermittent).
+     Win7's runtime has ID3D10Multithread on its D3D11 devices. */
+  if (SUCCEEDED(hr) && dev && *dev && !(flags & 1)) {
+    static const GUID iid_mt = {0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}}; void *mt = NULL;
+    if (SUCCEEDED(VCALL(*dev, 0, PQI_)(*dev, &iid_mt, &mt)) && mt) { VCALL(mt, 5, BOOL (WINAPI *)(void *, BOOL))(mt, TRUE); dx_release_real(mt); }
+    else { static LONG nm; if (InterlockedIncrement(&nm) <= 2) slog("[dx] D3D11CreateDevice: no ID3D10Multithread on the device"); } }
   if (FAILED(hr)) { static LONG nf; if (InterlockedIncrement(&nf) <= 6) slog("[dx] D3D11CreateDevice(adapter %p, type %d, flags 0x%x, %u levels) FAILED 0x%08lX (caller %p)", adapter, type, flags, nlev, (unsigned long)hr, __builtin_return_address(0)); }
   { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 8) { void *ra = __builtin_return_address(0); HMODULE cm = NULL; WCHAR mp[MAX_PATH] = L"?"; const WCHAR *b;
       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)ra, &cm)) GetModuleFileNameW(cm, mp, MAX_PATH); b = wcsrchr(mp, L'\\');

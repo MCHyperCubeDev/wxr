@@ -60,3 +60,17 @@ __declspec(dllexport) NTSTATUS NTAPI NtQueryWnfStateData(PVOID a, PVOID b, PVOID
 __declspec(dllexport) NTSTATUS NTAPI ZwQueryWnfStateData(PVOID a, PVOID b, PVOID c, PVOID d, PVOID e, PVOID f) { return NtQueryWnfStateData(a,b,c,d,e,f); }
 __declspec(dllexport) NTSTATUS NTAPI NtSetInformationVirtualMemory(HANDLE p, int cls, ULONG_PTR n, PVOID e, PVOID i, ULONG l) {
   (void)p;(void)cls;(void)n;(void)e;(void)i;(void)l; return STATUS_SUCCESS; /* a hint API (prefetch); ignoring is correct */ }
+
+/* ---- CM_Register_Notification / CM_Unregister_Notification (cfgmgr32, Win8+) ----------------------------------------------
+   Win7's cfgmgr32 has neither. dxcore (DXCoreCreateAdapterFactory) registers for graphics-adapter arrival/removal and gave up
+   with CR_CALL_NOT_IMPLEMENTED; Windows App SDK's NPUDetect (Windows AI capability probe, in Notepad 11 and Paint 11) then read
+   through the failed factory and crashed the app. Registration succeeds; no notification is ever delivered (adapters do not
+   come and go here), and the handle is freed on unregistration. */
+__declspec(dllexport) DWORD WINAPI CM_Register_Notification(const void *filter, void *ctx, void *cb, void **out) {
+  void *h; (void)filter; (void)ctx; (void)cb;
+  if (!out) return 0x1F;   /* CR_INVALID_POINTER */
+  h = HeapAlloc(GetProcessHeap(), 0, 16); if (!h) return 0x02;   /* CR_OUT_OF_MEMORY */
+  *out = h; { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 4) slog("[cm] CM_Register_Notification -> registered (no notifications on Win7)"); }
+  return 0; }   /* CR_SUCCESS */
+__declspec(dllexport) DWORD WINAPI CM_Unregister_Notification(void *h) {
+  if (!h) return 0x1F; HeapFree(GetProcessHeap(), 0, h); return 0; }

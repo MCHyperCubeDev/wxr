@@ -43,8 +43,8 @@ static void slog(const char *fmt, ...) {
   if (!strncmp(b, "[shell]", 7) || !strncmp(b, "[win]", 5) || !strncmp(b, "[rgaf]", 6)) { char d[560]; _snprintf(d, sizeof d - 2, "%s\n", b); OutputDebugStringA(d); }   /* shows up inline in wxrrun's log */
   { HMODULE self = NULL; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)slog, &self);
     GetModuleFileNameA(self, path, MAX_PATH); p = strrchr(path, '\\'); if (p) *p = 0; strcat(path, "\\wxrsys.log"); }
-  { static DWORD t0; DWORD t = GetTickCount(); if (!t0) t0 = t; t -= t0;   /* "[tid] s.mmm text": time since the first log line */
-    f = fopen(path, "a"); if (f) { fprintf(f, "[%lu] %lu.%03lu %s\n", GetCurrentThreadId(), t / 1000, t % 1000, b); fclose(f); } }
+  { static DWORD t0; DWORD t = GetTickCount(); if (!t0) t0 = t; t -= t0;   /* "[pid/tid] s.mmm text": time since the process's first log line */
+    f = fopen(path, "a"); if (f) { fprintf(f, "[%lu/%lu] %lu.%03lu %s\n", GetCurrentProcessId(), GetCurrentThreadId(), t / 1000, t % 1000, b); fclose(f); } }
   SetLastError(le);
 }
 __declspec(dllexport) void WINAPI WxrLog(const char *s) { if (s) slog("%s", s); }   /* wxrstub's rt_log writes here too */
@@ -89,6 +89,7 @@ static void obj_type_name(HANDLE h, char *out, size_t n);
 #include "wxrscm.inc"
 #include "wxrpackage.inc"
 #include "wxrldr.inc"       /* the loader layer: runs the image's Win10 files */
+#include "wxrchild.inc"     /* packaged exes an app starts itself get the layer too */
 #include "wxrstorage.inc"   /* StorageFolder stand-in for Package.InstalledLocation */
 #include "wxrprop.inc"      /* MF property handler for tags, propsys lookup, no third-party in-proc COM */
 #include "wxrgameinput.inc"   /* GameInput stand-in when the real one (its Win10 service) fails */

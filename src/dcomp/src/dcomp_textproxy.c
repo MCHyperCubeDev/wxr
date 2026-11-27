@@ -107,30 +107,58 @@ typedef struct { DWORD rva; BYTE len; BYTE code[14]; } TextHook_;
 static const TextHook_ g_th[2] = {
     { 0x71790, 14, { 0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56 } },    /* RT::DrawGlyphRun */
     { 0x718f0, 13, { 0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57 } } };        /* DC::DrawGlyphRun */
+/* hooks the implementation a vtable slot of obj points to (jumps - incremental-link / import thunks - followed); i: 0 = RT, 1 = DC hook */
+static void text_hook_slot(void *obj, int slot, int i, BYTE *base, DWORD size, const char *what)
+{
+    static void *const hooks[2] = { (void *)hk_rt_drawglyphrun, (void *)hk_dc_drawglyphrun }; BYTE *f = (BYTE *)(*(void ***)obj)[slot]; int hop; DWORD old;
+    for (hop = 0; hop < 4 && f; hop++) {
+        if (f[0] == 0xE9) f = f + 5 + *(INT32 *)(f + 1);
+        else if (f[0] == 0xEB) f = f + 2 + (signed char)f[1];
+        else if (f[0] == 0xFF && f[1] == 0x25) f = *(BYTE **)(f + 6 + *(INT32 *)(f + 2));
+        else break; }
+    if (!f || f < base || f + 16 > base + size) { comp_log("text hook (%s): slot %d is outside d2d1, its text stays blank\n", what, slot); return; }
+    if (f[0] == 0x48 && f[1] == 0xB8 && f[10] == 0xFF && f[11] == 0xE0) return;   /* this implementation is hooked already */
+    if ((DWORD)(f - base) == g_th[i].rva && memcmp(f, g_th[i].code, g_th[i].len)) { comp_log("text hook (%s): unexpected code at d2d1+%lx, its text stays blank\n", what, (unsigned long)g_th[i].rva); return; }
+    if (VirtualProtect(f, 12, PAGE_EXECUTE_READWRITE, &old)) {
+        f[0] = 0x48; f[1] = 0xB8; *(void **)(f + 2) = hooks[i]; f[10] = 0xFF; f[11] = 0xE0;
+        VirtualProtect(f, 12, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 12);
+        comp_log("text hook (%s, slot %d) armed at d2d1+%lx (glyph runs rasterized by DWrite on the CPU)\n", what, slot, (unsigned long)(f - base)); }
+}
+/* The other render-target classes of the same d2d1 have DrawGlyphRun implementations of their own: Notepad 11's editor (a windowed
+   RichEdit, class RichEditD2DPT, drawing through its own D2D render target) showed its caret and background but no text. A DC render
+   target and an HWND render target (on a hidden window) are made once from that d2d1 to find and hook their implementations. */
+static void text_hook_rt_classes(HMODULE hm, BYTE *base, DWORD size)
+{
+    typedef HRESULT (WINAPI *PCF)(int, REFIID, const void *, void **);
+    static const GUID iid_fac = {0x06152247, 0x6f50, 0x465a, {0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07}};    /* ID2D1Factory */
+    static const GUID iid_dc  = {0xe8f7fe7a, 0x191c, 0x466d, {0xad, 0x95, 0x97, 0x56, 0x78, 0xbd, 0xa9, 0x98}};    /* ID2D1DeviceContext */
+    struct { int type; UINT fmt; int alpha; float dpix, dpiy; int usage; int minlevel; } rtp = { 0, 87 /* B8G8R8A8 */, 1 /* PREMULTIPLIED */, 0, 0, 0, 0 };
+    PCF cf = (PCF)GetProcAddress(hm, "D2D1CreateFactory"); void *fac = NULL, *rt = NULL, *dc = NULL; HWND w;
+    if (!cf || FAILED(cf(0 /* SINGLE_THREADED */, &iid_fac, NULL, &fac)) || !fac) { comp_log("text hooks: no factory from this d2d1 for the render-target classes\n"); return; }
+    if (SUCCEEDED(VT(fac, 16, HRESULT (WINAPI *)(void *, const void *, void **))(fac, &rtp, &rt)) && rt) {          /* CreateDCRenderTarget */
+        text_hook_slot(rt, 29, 0, base, size, "DC render target");
+        if (SUCCEEDED(((IUnknown *)rt)->lpVtbl->QueryInterface((IUnknown *)rt, &iid_dc, &dc)) && dc) { text_hook_slot(dc, 29, 0, base, size, "DC render target, context"); text_hook_slot(dc, 82, 1, base, size, "DC render target, context"); ((IUnknown *)dc)->lpVtbl->Release((IUnknown *)dc); dc = NULL; }
+        ((IUnknown *)rt)->lpVtbl->Release((IUnknown *)rt); rt = NULL; }
+    w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, NULL, NULL, NULL, NULL);
+    if (w) { struct { HWND h; UINT cx, cy; int opt; } hp = { w, 8, 8, 0 };
+        if (SUCCEEDED(VT(fac, 14, HRESULT (WINAPI *)(void *, const void *, const void *, void **))(fac, &rtp, &hp, &rt)) && rt) {   /* CreateHwndRenderTarget */
+            text_hook_slot(rt, 29, 0, base, size, "HWND render target");
+            if (SUCCEEDED(((IUnknown *)rt)->lpVtbl->QueryInterface((IUnknown *)rt, &iid_dc, &dc)) && dc) { text_hook_slot(dc, 29, 0, base, size, "HWND render target, context"); text_hook_slot(dc, 82, 1, base, size, "HWND render target, context"); ((IUnknown *)dc)->lpVtbl->Release((IUnknown *)dc); }
+            ((IUnknown *)rt)->lpVtbl->Release((IUnknown *)rt); }
+        DestroyWindow(w); }
+    ((IUnknown *)fac)->lpVtbl->Release((IUnknown *)fac);
+}
 /* called with a device context of the d2d1 that XAML uses (a surface's s->dc): finds that module and hooks it once */
 void dc_text_hooks_install(void *dc)
 {
-    static LONG done; HMODULE hm = NULL; BYTE *base; DWORD size, old; int i; void *hooks[2] = { (void *)hk_rt_drawglyphrun, (void *)hk_dc_drawglyphrun };
+    static LONG done; HMODULE hm = NULL; BYTE *base; DWORD size;
     if (!dc || InterlockedExchange(&done, 1)) return;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)**(void ***)dc, &hm) || !hm) return;
     base = (BYTE *)hm; size = ((IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew))->OptionalHeader.SizeOfImage;
     { WCHAR p[MAX_PATH] = L"?"; GetModuleFileNameW(hm, p, MAX_PATH); comp_log("text hooks: context %p belongs to %ls\n", dc, p); }
-    for (i = 0; i < 2; i++) {
-        /* the implementation is found through the context's own vtable (slot 29 / 82), so any d2d1 build works (19041.6456: the
-           fixed RVAs in g_th, 19041.3803 WXR image: elsewhere); jumps (incremental-link / import thunks) are followed */
-        static const int slot[2] = { 29, 82 }; BYTE *f = (BYTE *)(*(void ***)dc)[slot[i]]; int hop;
-        for (hop = 0; hop < 4 && f; hop++) {
-            if (f[0] == 0xE9) f = f + 5 + *(INT32 *)(f + 1);
-            else if (f[0] == 0xEB) f = f + 2 + (signed char)f[1];
-            else if (f[0] == 0xFF && f[1] == 0x25) f = *(BYTE **)(f + 6 + *(INT32 *)(f + 2));
-            else break; }
-        if (!f || f < base || f + 16 > base + size) { comp_log("text hook %d: slot %d is outside d2d1, text stays blank\n", i, slot[i]); continue; }
-        if ((DWORD)(f - base) == g_th[i].rva && memcmp(f, g_th[i].code, g_th[i].len)) { comp_log("text hook %d: unexpected code at d2d1+%lx, text stays blank\n", i, (unsigned long)g_th[i].rva); continue; }
-        comp_log("text hook %d: slot %d -> d2d1+%lx (%02x %02x %02x %02x %02x %02x)\n", i, slot[i], (unsigned long)(f - base), f[0], f[1], f[2], f[3], f[4], f[5]);
-        if (VirtualProtect(f, 12, PAGE_EXECUTE_READWRITE, &old)) {
-            f[0] = 0x48; f[1] = 0xB8; *(void **)(f + 2) = hooks[i]; f[10] = 0xFF; f[11] = 0xE0;
-            VirtualProtect(f, 12, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 12);
-            comp_log("text hook %d armed at d2d1+%lx (glyph runs rasterized by DWrite on the CPU)\n", i, (unsigned long)(f - base));
-        }
-    }
+    /* the implementations are found through the vtables (slot 29 / 82), so any d2d1 build works (19041.6456: the fixed RVAs in g_th,
+       19041.3803 WXR image: elsewhere) */
+    text_hook_slot(dc, 29, 0, base, size, "context, RT::DrawGlyphRun");
+    text_hook_slot(dc, 82, 1, base, size, "context, DC::DrawGlyphRun");
+    text_hook_rt_classes(hm, base, size);
 }

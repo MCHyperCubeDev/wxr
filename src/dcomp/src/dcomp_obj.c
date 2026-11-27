@@ -84,6 +84,28 @@ static BOOL CALLBACK dev_default(PINIT_ONCE io, PVOID p, PVOID *c)
     ID3D11Device_QueryInterface(d3d, &IID_IDXGIDevice, (void **)&dx); if (dx) { dev_from_dxgi(dx, d3d); IDXGIDevice_Release(dx); } ID3D11Device_Release(d3d); return TRUE;
 }
 DcDev *dc_dev(void) { InitOnceExecuteOnce(&g_dev_once, dev_default, NULL, NULL); return g_dev.d2d ? &g_dev : NULL; }
+/* The rendering device's own lock (ID3D10Multithread::Enter/Leave; wxrsys switches on multithread protection for every device that is not
+   single-threaded). A frame (D2D draw + Present) runs on the UI thread, often on a client's device: WinUI 3's lifted compositor (dwmcorei)
+   renders on that same device from its own thread, and the two interleaved on one immediate context - NVIDIA's driver crashed tearing down
+   a context state (Notepad 11, ~3 s after start). Holding the lock for the whole frame makes the other thread's D3D calls wait; D2D restores
+   the context state it swapped in, so that thread finds its state as it left it. Taken after g_dc_lock, never before (lock order). */
+void dc_dev_lock(int on)
+{
+    static void *mt; static LONG looked;
+    if (!InterlockedCompareExchange(&looked, 1, 0)) {
+        static const GUID iid_mt = {0x9B7E4E00, 0x342C, 0x4106, {0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}};   /* ID3D10Multithread */
+        DcDev *d = dc_dev(); void *m = NULL;
+        /* only alongside the lifted compositor (WinUI 3). With UWP XAML (Calculator) XAML's render thread holds the device lock inside D2D
+           while it calls into dcomp (g_dc_lock): a frame lock there deadlocked the UI thread against it. */
+        if (!GetModuleHandleW(L"dwmcorei.dll")) d = NULL;
+        if (d && d->d3d && SUCCEEDED(ID3D11Device_QueryInterface(d->d3d, &iid_mt, &m)) && m) {
+            if (((BOOL (STDMETHODCALLTYPE *)(void *))(*(void ***)m)[6])(m)) mt = m;   /* GetMultithreadProtected: only when protected */
+            else ((IUnknown *)m)->lpVtbl->Release((IUnknown *)m); }
+        comp_log("frame lock: %s\n", mt ? "device lock held across each frame" : "none (not a WinUI 3 process, or the device is not multithread-protected)");
+        InterlockedExchange(&looked, 2); }
+    while (looked != 2) Sleep(0);
+    if (mt) ((void (STDMETHODCALLTYPE *)(void *))(*(void ***)mt)[on ? 3 : 4])(mt);   /* Enter / Leave */
+}
 HRESULT dc_set_rendering_device(IUnknown *u)
 {
     IDXGIDevice *dx = NULL; ID3D11Device *d3d = NULL; ID2D1Device *d2 = NULL; HRESULT hr;

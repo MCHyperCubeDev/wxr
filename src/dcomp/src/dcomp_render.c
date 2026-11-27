@@ -588,6 +588,7 @@ static void tree_dump(FILE *f, Visual *v, int depth)
 }
 /* a render request (renders are driven by WM_PAINT) */
 static void dc_request_paint(HWND h) { InvalidateRect(h, NULL, FALSE); }
+void dc_dev_lock(int on);   /* dcomp_obj.c: the rendering device's D3D lock, held across a frame */
 static void target_render(DTarget *t)
 {
     Compositor *c = (Compositor *)t->o.comp; HRESULT hr; static LONG nrender;
@@ -620,6 +621,7 @@ static void target_render(DTarget *t)
 #endif
     if (!t->hwnd || !ensure_rt(t)) { if (k <= 3) comp_log("render #%ld: no render target (hwnd %p)\n", k, (void *)t->hwnd); return; }
     EnterCriticalSection(&g_dc_lock);
+    dc_dev_lock(1);   /* after g_dc_lock (lock order); released once the frame is presented */
     { LARGE_INTEGER q0, q1, q2, q3, q4; memset(&g_pf, 0, sizeof g_pf); QueryPerformanceCounter(&q0);
     c->rendering++; c->dc_pending = 0; comp_tick(&c->o);
     QueryPerformanceCounter(&q1);
@@ -636,7 +638,8 @@ static void target_render(DTarget *t)
     if (hr == (HRESULT)0x8899000C) release_rt(t); else if (FAILED(hr)) comp_log("EndDraw failed 0x%08lX\n", (unsigned long)hr);
     c->rendering--;
     LeaveCriticalSection(&g_dc_lock);
-    if (t->sc) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = IDXGISwapChain1_Present(t->sc, 1, 0); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1); if (FAILED(hr) && k <= 200) comp_log("Present failed 0x%08lX\n", (unsigned long)hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { comp_log("device removed/reset (0x%08lX)\n", (unsigned long)hr); release_rt(t); }
+    if (!t->sc) dc_dev_lock(0);
+    if (t->sc) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = IDXGISwapChain1_Present(t->sc, 1, 0); dc_dev_lock(0); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1); if (FAILED(hr) && k <= 200) comp_log("Present failed 0x%08lX\n", (unsigned long)hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { comp_log("device removed/reset (0x%08lX)\n", (unsigned long)hr); release_rt(t); }
       else if (SUCCEEDED(hr)) {   /* the WXR shell's splash screen leaves once the app's frames arrive (wxrsys WxrFramePresented) */
         static void (WINAPI *fp)(HWND); static LONG looked;
         if (!InterlockedExchange(&looked, 1)) { HMODULE u = GetModuleHandleA("wxrsys.dll"); fp = u ? (void (WINAPI *)(HWND))GetProcAddress(u, "WxrFramePresented") : NULL; }
