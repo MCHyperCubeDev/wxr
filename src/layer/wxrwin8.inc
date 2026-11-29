@@ -97,18 +97,21 @@ __declspec(dllexport) BOOL WINAPI WxrDManipRegisterDispatchHooks(DWORD flags, vo
   g_dmanip_prehook = pre; g_dmanip_posthook = post; return TRUE; }
 /* #2503 / #2504 (api-ms-win-rtcore-ntuser-private-l1-1-1, names unknown): CManagerImpl::Activate registers the window it manipulates
    (id, s_DelegateInputCallback(MSG *, void *), context, hwnd, flags 0x1000, 0); _ClearWindow(hwnd, 2) drops it. Recorded for the
-   input layer, which will hand the window's input to the callback. */
+   input layer, which will hand the window's input to the callback. Every WinUI 3 island and popup registers one and destroyed windows
+   are not always dropped: a slot whose window is gone is reused, and a full table still succeeds (a fixed 8 with ERROR_NOT_ENOUGH_MEMORY
+   made InputSinkInfrastructure fail fast once enough menus had opened - Notepad 11 closed on its View menu). */
 typedef struct { DWORD id; void *cb, *ctx; HWND hwnd; } DmWin;
-DmWin g_dmanip_win[8];
+#define DMANIP_WINS 64
+DmWin g_dmanip_win[DMANIP_WINS];
 __declspec(dllexport) BOOL WINAPI WxrDManipRegisterWindow(DWORD id, void *cb, void *ctx, HWND hwnd, DWORD flags, DWORD_PTR extra) {
   int i, free_ = -1;
   slog("[dmanip] register window %p id=%lu cb=%p ctx=%p flags=0x%lx extra=%p", (void *)hwnd, id, cb, ctx, flags, (void *)extra);
-  for (i = 0; i < 8; i++) { if (g_dmanip_win[i].hwnd == hwnd) { free_ = i; break; } if (!g_dmanip_win[i].hwnd && free_ < 0) free_ = i; }
-  if (free_ < 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+  for (i = 0; i < DMANIP_WINS; i++) { if (g_dmanip_win[i].hwnd == hwnd) { free_ = i; break; } if ((!g_dmanip_win[i].hwnd || !IsWindow(g_dmanip_win[i].hwnd)) && free_ < 0) free_ = i; }
+  if (free_ < 0) { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 3) slog("[dmanip] window table full: %p not recorded", (void *)hwnd); return TRUE; }
   g_dmanip_win[free_].id = id; g_dmanip_win[free_].cb = cb; g_dmanip_win[free_].ctx = ctx; g_dmanip_win[free_].hwnd = hwnd; return TRUE; }
 __declspec(dllexport) BOOL WINAPI WxrDManipUnregisterWindow(HWND hwnd, DWORD how) {
   int i; slog("[dmanip] unregister window %p how=%lu", (void *)hwnd, how);
-  for (i = 0; i < 8; i++) if (g_dmanip_win[i].hwnd == hwnd) memset(&g_dmanip_win[i], 0, sizeof g_dmanip_win[i]);
+  for (i = 0; i < DMANIP_WINS; i++) if (g_dmanip_win[i].hwnd == hwnd) memset(&g_dmanip_win[i], 0, sizeof g_dmanip_win[i]);
   return TRUE; }
 /* RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, ULONG *family, ULONG *form): DEVICEFAMILYINFOENUM_DESKTOP = 3; XAML takes its "phone/PAL" paths for other families */
 __declspec(dllexport) void WINAPI RtlGetDeviceFamilyInfoEnum(unsigned long long *ver, DWORD *family, DWORD *form) {

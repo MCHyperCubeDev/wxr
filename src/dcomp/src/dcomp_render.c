@@ -9,6 +9,8 @@
 struct DTarget {
     CObj o; HWND hwnd; BOOL topmost; Visual *root; WNDPROC oldproc; BOOL subclassed; BOOL root_explicit;
     IDXGISwapChain1 *sc; ID2D1DeviceContext *rt; ID2D1Bitmap1 *back; ID2D1SolidColorBrush *solid; UINT w, h; BOOL timer; BOOL in_paint; CView dct; double last_present_ms;
+    BOOL popup; RECT blur; float blurrad;   /* popups: per-pixel alpha; the Aero blur region now set */
+    int bd; D2D1_RECT_F bdbox, clipbox; float bdrad, cliprad;   /* while drawing: inside the system backdrop; its device box this frame; the clips' box/radius */
     D2D1_RECT_F cull;                  /* while drawing: the device rectangle anything visible must touch (target bounds narrowed by the clips above) */
 };
 static const WCHAR PROP_TARGET[] = L"wxr.comptarget";
@@ -28,8 +30,12 @@ static HRESULT bind_backbuffer(DTarget *t)
 {
     IDXGISurface *surf = NULL; D2D1_BITMAP_PROPERTIES1 bp; HRESULT hr; D2D1_COLOR_F white = { 1, 1, 1, 1 };
     hr = IDXGISwapChain1_GetBuffer(t->sc, 0, &IID_IDXGISurface, (void **)&surf); if (FAILED(hr)) return hr;
-    memset(&bp, 0, sizeof bp); bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE; bp.dpiX = 96; bp.dpiY = 96; bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(t->rt, surf, &bp, &t->back); IDXGISurface_Release(surf); if (FAILED(hr)) return hr;
+    /* premultiplied: Win7's DWM blends the window's alpha in the glass (extended frame) area and in blur-behind popups, so translucent
+       fills (WinUI's tab strip, its dialog smoke) must keep their alpha, not turn black (IGNORE wrote alpha 1 everywhere) */
+    memset(&bp, 0, sizeof bp); bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED; bp.dpiX = 96; bp.dpiY = 96; bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(t->rt, surf, &bp, &t->back);
+    if (FAILED(hr)) { comp_log("premultiplied back buffer refused 0x%08lX: alpha ignored\n", (unsigned long)hr); bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE; hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(t->rt, surf, &bp, &t->back); }
+    IDXGISurface_Release(surf); if (FAILED(hr)) return hr;
     ID2D1DeviceContext_SetTarget(t->rt, (void *)t->back);
     if (!t->solid) hr = DCB_CreateSolidColorBrush(t->rt, &white, NULL, &t->solid);
     return hr;
@@ -43,6 +49,38 @@ extern char g_tick_stats[160];
 static int perflog(void) { static int v = -1; if (v < 0) v = GetEnvironmentVariableA("WXR_PERFLOG", NULL, 0) ? 1 : 0; return v; }
 static void draw_brush_rect_(DTarget *t, CObj *b, float w, float h, float opacity);
 static void brush_desc(CObj *b, char *out, size_t n);
+/* top-level popups (WinUI 3 flyouts, menus, tooltips: PopupWindowSiteBridge) are layered / no-redirection windows on Win10, see-through
+   around their rounded corners and shadows. Win7 shows a window's alpha only inside glass: blur-behind with an EMPTY region turns on
+   per-pixel alpha for the whole window without any blur. Not for captioned windows (their transparent pixels would show the desktop). */
+static BOOL popup_alpha(HWND h)
+{
+    typedef struct { DWORD dwFlags; BOOL fEnable; HRGN hRgnBlur; BOOL fTransitionOnMaximized; } BB;
+    static HRESULT (WINAPI *bb)(HWND, const BB *); static LONG looked; LONG st = GetWindowLongW(h, GWL_STYLE); BB b; HRESULT hr;
+    if ((st & WS_CHILD) || !(st & WS_POPUP) || (st & WS_CAPTION) == WS_CAPTION) return FALSE;
+    if (!InterlockedExchange(&looked, 1)) { HMODULE m = LoadLibraryW(L"dwmapi.dll"); bb = m ? (HRESULT (WINAPI *)(HWND, const BB *))GetProcAddress(m, "DwmEnableBlurBehindWindow") : NULL; }
+    if (!bb) return FALSE;
+    b.dwFlags = 1 | 2; b.fEnable = TRUE; b.hRgnBlur = CreateRectRgn(0, 0, -1, -1); b.fTransitionOnMaximized = FALSE;   /* DWM_BB_ENABLE | DWM_BB_BLURREGION */
+    hr = bb(h, &b); if (b.hRgnBlur) DeleteObject(b.hRgnBlur);
+    { static LONG nl; if (InterlockedIncrement(&nl) <= 8) comp_log("popup %p: per-pixel alpha (blur-behind, empty region) -> 0x%08lX\n", (void *)h, (unsigned long)hr); }
+    return SUCCEEDED(hr);
+}
+/* WinUI 3 acrylic in popups (menus, flyouts): the system backdrop arrives through a shared target (dcomp_manip.c: Visual.backdrop) as its
+   fallback colour. Win10 blurs what is behind the window under it; here Win7's own glass blur does that: the backdrop is drawn as a
+   translucent tint (POPUP_TINT) and the blur region follows the box it was drawn in (its clips: the menu body, without the shadow margin). */
+#define POPUP_TINT 0.55f
+static void popup_blur(DTarget *t)
+{
+    typedef struct { DWORD dwFlags; BOOL fEnable; HRGN hRgnBlur; BOOL fTransitionOnMaximized; } BB;
+    static HRESULT (WINAPI *bb)(HWND, const BB *); RECT r;
+    if (!bb) { HMODULE mo = GetModuleHandleW(L"dwmapi.dll"); bb = mo ? (HRESULT (WINAPI *)(HWND, const BB *))GetProcAddress(mo, "DwmEnableBlurBehindWindow") : NULL; if (!bb) return; }
+    if (t->bdbox.right > t->bdbox.left && t->bdbox.bottom > t->bdbox.top) { r.left = (LONG)floorf(t->bdbox.left + 0.5f); r.top = (LONG)floorf(t->bdbox.top + 0.5f); r.right = (LONG)floorf(t->bdbox.right + 0.5f); r.bottom = (LONG)floorf(t->bdbox.bottom + 0.5f); }
+    else SetRectEmpty(&r);
+    if (!EqualRect(&r, &t->blur) || t->bdrad != t->blurrad) { BB b; HRESULT hr; int dia = (int)(t->bdrad * 2.0f + 0.5f); t->blur = r; t->blurrad = t->bdrad;
+        b.dwFlags = 1 | 2; b.fEnable = TRUE; b.fTransitionOnMaximized = FALSE;
+        b.hRgnBlur = IsRectEmpty(&r) ? CreateRectRgn(0, 0, -1, -1) : dia > 1 ? CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, dia, dia) : CreateRectRgn(r.left, r.top, r.right, r.bottom);
+        hr = bb(t->hwnd, &b); if (b.hRgnBlur) DeleteObject(b.hRgnBlur);
+        { static LONG nl; if (InterlockedIncrement(&nl) <= 20) comp_log("popup %p: blur region %ld,%ld..%ld,%ld radius %.1f -> 0x%08lX\n", (void *)t->hwnd, r.left, r.top, r.right, r.bottom, t->bdrad, (unsigned long)hr); } }
+}
 static BOOL ensure_rt(DTarget *t)
 {
     RECT rc; DcDev *d; DXGI_SWAP_CHAIN_DESC1 sd; HRESULT hr;
@@ -54,6 +92,7 @@ static BOOL ensure_rt(DTarget *t)
     hr = IDXGIFactory2_CreateSwapChainForHwnd(d->dxf, (IUnknown *)d->d3d, t->hwnd, &sd, NULL, NULL, &t->sc);
     if (FAILED(hr)) { comp_log("CreateSwapChainForHwnd failed 0x%08lX\n", (unsigned long)hr); t->sc = NULL; return FALSE; }
     IDXGIFactory2_MakeWindowAssociation(d->dxf, t->hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    t->popup = popup_alpha(t->hwnd); SetRectEmpty(&t->blur);
     hr = ID2D1Device_CreateDeviceContext(d->d2d, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &t->rt);
     if (SUCCEEDED(hr)) hr = bind_backbuffer(t);
     if (FAILED(hr)) { comp_log("D2D device context / back buffer failed 0x%08lX\n", (unsigned long)hr); release_rt(t); return FALSE; }
@@ -405,7 +444,7 @@ static D2D1_RECT_F dev_bbox(const Mat *m, float l, float tp, float r, float b)
 static int rect_hits(const D2D1_RECT_F *a, const D2D1_RECT_F *b) { return a->left < b->right && b->left < a->right && a->top < b->bottom && b->top < a->bottom; }
 static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float popacity)
 {
-    ID2D1DeviceContext *rt = t->rt; Mat lm, world; float ew, eh, op; int i, pushed, self = 1; ID2D1Layer *layer = NULL; ID2D1Geometry *geo = NULL; D2D1_RECT_F cull0 = t->cull;
+    ID2D1DeviceContext *rt = t->rt; Mat lm, world; float ew, eh, op; int i, pushed, self = 1; ID2D1Layer *layer = NULL; ID2D1Geometry *geo = NULL; D2D1_RECT_F cull0 = t->cull, clip0 = t->clipbox; int bd0 = t->bd; float crad0 = t->cliprad;
     if (!v->visible) return;
     g_pf.visuals++;
     /* ParentForTransform (dcomp SetTransformParent/2): the visual is positioned relative to that visual instead of its tree parent. XAML hangs
@@ -413,6 +452,10 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
     if (v->parentForTransform && v->parentForTransform != v->parent) { float tw, th; pm = world_of(t, v->parentForTransform, 0, &tw, &th); pw = tw; ph = th; }
     lm = visual_local_matrix(v, 0, 0, pw, ph, &ew, &eh); world = mat_mul(lm, pm); op = popacity * v->opacity;
     if (op <= 0.0f) return;
+    /* popups: dcomp (interop) visuals have no size and do not bound what they hold. A size-less, brushless one passes its parent's box on,
+       and so does a WinRT one hung under one (the shared visual the system backdrop attaches to): the backdrop colour (RelativeSize 1) filled 0 x 0 */
+    if (t->popup && ew <= 0 && eh <= 0 && v->size.X == 0 && v->size.Y == 0 && v->relSize.X == 0 && v->relSize.Y == 0 && (v->dcx || (v->parent && v->parent->dcx))
+        && !(comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush)) { ew = pw; eh = ph; }
     /* a dcomp content visual (IDCompositionVisual::SetContent) has no size of its own: its box is the content's. Without this the cull below
        took it for an empty box and never drew it (WinUI 3: the lifted compositor's whole frame is one such visual - the window stayed black) */
     if ((ew <= 0 || eh <= 0) && v->dcx && v->dcx->surfbrush && comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush == v->dcx->surfbrush) {
@@ -438,12 +481,26 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
         D2D1_RECT_F bw = dev_bbox(&world, 0, 0, ew, eh);
         if (bw.right - bw.left > 3.0f * (float)t->w) self = 0; }
     pushed = push_clip(t, v, world, ew, eh, &layer, &geo);
+    if (t->popup) {   /* the clips' device box (and corner radius), for the backdrop's blur region */
+        D2D1_RECT_F gb; if (v->backdrop) t->bd++;
+        if (geo && SUCCEEDED(ID2D1Geometry_GetBounds(geo, NULL, &gb))) { if (gb.left > t->clipbox.left) t->clipbox.left = gb.left; if (gb.top > t->clipbox.top) t->clipbox.top = gb.top;
+            if (gb.right < t->clipbox.right) t->clipbox.right = gb.right; if (gb.bottom < t->clipbox.bottom) t->clipbox.bottom = gb.bottom;
+            { CObj *cg = v->clip->cls == CLS_CompositionGeometricClip ? ((GeoClip *)v->clip)->geo : NULL; if (cg && cg->cls == CLS_CompositionRoundedRectangleGeometry && ((RRectGeo *)cg)->radius.X > 0) t->cliprad = ((RRectGeo *)cg)->radius.X; } }
+    }
+    if (self && t->bd && comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush) {   /* popup backdrop: a tint over Aero blur */
+        D2D1_RECT_F sb = dev_bbox(&world, 0, 0, ew, eh);
+        if (sb.left < t->clipbox.left) sb.left = t->clipbox.left; if (sb.top < t->clipbox.top) sb.top = t->clipbox.top; if (sb.right > t->clipbox.right) sb.right = t->clipbox.right; if (sb.bottom > t->clipbox.bottom) sb.bottom = t->clipbox.bottom;
+        if (sb.right > sb.left && sb.bottom > sb.top) {
+            if (t->bdbox.right <= t->bdbox.left) t->bdbox = sb;
+            else { if (sb.left < t->bdbox.left) t->bdbox.left = sb.left; if (sb.top < t->bdbox.top) t->bdbox.top = sb.top; if (sb.right > t->bdbox.right) t->bdbox.right = sb.right; if (sb.bottom > t->bdbox.bottom) t->bdbox.bottom = sb.bottom; }
+            t->bdrad = t->cliprad; }
+    }
     if (self && comp_is_a(v->o.cls, CLS_SpriteVisual)) {
         D2D1_MATRIX_3X2_F wm = to_d2d(world);
         DCB_SetTransform(rt, &wm);
         DCB_SetAntialiasMode(rt, v->borderMode == Windows_UI_Composition_CompositionBorderMode_Hard ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (((Sprite *)v)->brush) g_pf.sprites++;
-        fill_sprite(t, (Sprite *)v, ew, eh, op);
+        fill_sprite(t, (Sprite *)v, ew, eh, t->bd ? op * POPUP_TINT : op);
     }
     if (self && v->o.cls == CLS_ShapeVisual) {
         PCol *pc = (PCol *)((ShapeVisual *)v)->shapes; UINT32 k; PF_T0; if (pc) for (k = 0; k < pc->n; k++) draw_shape(t, pc->s[k], world, op); PF_T1(ms_shape);
@@ -456,7 +513,7 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
     else if (pushed == 2) DCB_PopLayer(rt);
     if (layer) ID2D1Layer_Release(layer);
     if (geo) ID2D1Geometry_Release(geo);
-    t->cull = cull0;
+    t->cull = cull0; t->clipbox = clip0; t->bd = bd0; t->cliprad = crad0;
 }
 
 static void ensure_timer(DTarget *t, BOOL want)
@@ -516,9 +573,10 @@ static void repaint_children_above(DTarget *t)
 }
 static void draw_scene(DTarget *t, ID2D1DeviceContext *dc, UINT w, UINT h)
 {
-    D2D1_COLOR_F clear = { 0, 0, 0, 1 }; D2D1_MATRIX_3X2_F id = id_matrix(); Mat m = mat_id(); Visual *root = t->root;
+    D2D1_COLOR_F clear = { 0, 0, 0, 0 };   /* transparent: what WinUI leaves undrawn is glass (Mica's place), black outside it */ D2D1_MATRIX_3X2_F id = id_matrix(); Mat m = mat_id(); Visual *root = t->root;
     ID2D1DeviceContext *save = t->rt; t->rt = dc;                                         /* the draw helpers use t->rt */
     t->cull.left = 0; t->cull.top = 0; t->cull.right = (float)w; t->cull.bottom = (float)h;
+    t->clipbox = t->cull; t->bd = 0; t->cliprad = 0; t->bdrad = 0; memset(&t->bdbox, 0, sizeof t->bdbox);
     DCB_SetTransform(dc, &id); DCB_Clear(dc, &clear);
     draw_scene_under(t, dc); DCB_SetTransform(dc, &id);
     if (!root && !t->root_explicit) root = pick_root(t);
@@ -568,8 +626,8 @@ static void tree_dump(FILE *f, Visual *v, int depth)
 {
     int i; char bd[400] = "";
     if (comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush) brush_desc(((Sprite *)v)->brush, bd, sizeof bd);
-    fprintf(f, "%*s%s vis=%d op=%.2f off=(%.1f,%.1f) size=(%.1f,%.1f) tm=(%.2f %.2f / %.1f,%.1f) clip=%s %s\n", depth * 2, "", g_cd[v->o.cls].sname, v->visible, v->opacity, v->offset.X, v->offset.Y,
-            v->size.X, v->size.Y, v->tm.M11, v->tm.M22, v->tm.M41, v->tm.M42, v->clip ? g_cd[v->clip->cls].sname : "-", bd);
+    fprintf(f, "%*s%s vis=%d op=%.2f off=(%.1f,%.1f) size=(%.1f,%.1f) rel=(%.2f,%.2f) dcx=%d%s tm=(%.2f %.2f / %.1f,%.1f) clip=%s %s\n", depth * 2, "", g_cd[v->o.cls].sname, v->visible, v->opacity, v->offset.X, v->offset.Y,
+            v->size.X, v->size.Y, v->relSize.X, v->relSize.Y, v->dcx != NULL, v->backdrop ? " BACKDROP" : "", v->tm.M11, v->tm.M22, v->tm.M41, v->tm.M42, v->clip ? g_cd[v->clip->cls].sname : "-", bd);
     if (v->parentForTransform) fprintf(f, "%*s<visual %p: transform parent %p>\n", depth * 2 + 2, "", (void *)v, (void *)v->parentForTransform);
     else if (comp_is_a(v->o.cls, CLS_ContainerVisual) && !((Container *)v)->nkids) fprintf(f, "%*s<visual %p>\n", depth * 2 + 2, "", (void *)v);
     if (v->clip && v->clip->cls == CLS_CompositionGeometricClip) { CObj *g = ((GeoClip *)v->clip)->geo;   /* the clip's geometry (dcomp rectangle clips arrive as these) */
@@ -646,6 +704,7 @@ static void target_render(DTarget *t)
         static void (WINAPI *fp)(HWND); static LONG looked;
         if (!InterlockedExchange(&looked, 1)) { HMODULE u = GetModuleHandleA("wxrsys.dll"); fp = u ? (void (WINAPI *)(HWND))GetProcAddress(u, "WxrFramePresented") : NULL; }
         if (fp) fp(t->hwnd); repaint_children_above(t); } }
+    if (t->sc && t->popup) popup_blur(t);   /* outside every lock: DWM can call back into the popup's thread */
     comp_batch_fire(&c->o);
     if (c->dirty) { c->dirty = 0; if (!comp_has_active(&c->o) && IsWindow(t->hwnd)) dc_request_paint(t->hwnd); }
     ensure_timer(t, comp_has_active(&c->o));

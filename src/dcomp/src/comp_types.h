@@ -80,7 +80,7 @@ void comp_invalidate(CObj *comp);                 /* something changed: schedule
 /* ---- visuals ---- */
 typedef struct Visual {
     CObj o;
-    V2 anchor; int borderMode; V3 center; CObj *clip; int composite, backface; BYTE visible, hittest, snap;
+    V2 anchor; int borderMode; V3 center; CObj *clip; int composite, backface; BYTE visible, hittest, snap, backdrop /* root of a system-backdrop shared target (dcomp_manip.c) */;
     V3 offset; float opacity; Quat orient; struct Visual *parent; float rotation /*radians*/; V3 axis; V3 scale; V2 size; M44 tm;
     V3 relOffset; V2 relSize; struct Visual *parentForTransform;
     CView dcv, dcv3, dcvpl, dcvr; struct DcVis *dcx;                                /* dcomp.dll only: IDCompositionVisual views + private data (unused in own mode) */

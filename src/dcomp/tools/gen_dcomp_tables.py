@@ -27,7 +27,7 @@ assert len(INTEROP) == 73, len(INTEROP)
 VIS1 = ['SetOffsetXAnim','SetOffsetX','SetOffsetYAnim','SetOffsetY','SetTransformObject','SetTransformMatrix','SetTransformParent','SetEffect',
         'SetBitmapInterpolationMode','SetBorderMode','SetClipObject','SetClipRect','SetContent','AddVisual','RemoveVisual','RemoveAllVisuals','SetCompositeMode']   # 3..19
 INTEROP_VIS = VIS1 + ['SetOpacityMode','SetBackFaceVisibility','Slot22','Slot23','Slot24','Slot25','SetDepthMode','SetOffsetZAnim','SetOffsetZ','SetOpacity','SetOpacityAnim',
-        'Slot31','Slot32','SetVisible','SetTransformMode','SetInput','SetWidth','SetHeight','Slot38','Slot39','Slot40','Slot41','Slot42','Slot43',
+        'SetTransform3D','SetTransform3DMatrix','SetVisible','SetTransformMode','SetInput','SetWidth','SetHeight','Slot38','Slot39','Slot40','Slot41','Slot42','Slot43',
         'GetVisualCollection','RealClose','Slot46','Slot47','Slot48','SetTransformParent2','Slot50','Slot51']                                          # 3..51
 # 19041 layout: XAML (HWCompTreeNodeWinRT::GetVisualCollectionFromWUCSpineVisual) calls GetVisualCollection at 44, one before wine-uwp's 26100
 # reading (45); SetInput at 35 still matches, so 26100's extra slot lies in 38..43 and everything from GetVisualCollection on moves down one.
@@ -63,7 +63,7 @@ TABLES += [('Q%d' % k, ['Slot%d' % i for i in range(3, 40)], 'dcX') for k in ran
 # implemented (strong) functions, by prefix: everything else becomes a logging stub
 IMPL = {
  'dcD': 'Commit WaitForCommitCompletion GetFrameStatistics CreateVisual CreateSurfaceFactory CreateSurface CreateVirtualSurface CreateTranslateTransform CreateScaleTransform CreateRotateTransform CreateSkewTransform CreateMatrixTransform CreateTransformGroup CreateRectangleClip CreateAnimation CreateTargetForHwnd CheckDeviceState EnableWhitePixelOptimization OfferSurfaceResources ReclaimSurfaceResources DisableD2DStatePreservation Flush CommitMainDevice CreateSharedResource OpenSharedResourceHandle OpenSharedResource CreateInteraction CreateTouchInteractionConfiguration CreateTouchpadInteractionConfiguration CreatePenInteractionConfiguration OpenSharedResource2 CreateEffectGroup GetCurrentBatchID GetLastConfirmedBatchId'.split(),
- 'dcV': 'SetOffsetXAnim SetOffsetYAnim SetOpacityAnim SetOffsetX SetOffsetY SetTransformObject SetTransformMatrix SetTransformParent SetBorderMode SetClipObject SetClipRect SetContent AddVisual RemoveVisual RemoveAllVisuals SetOpacity SetVisible SetWidth SetHeight GetVisualCollection RealClose SetTransformParent2'.split(),
+ 'dcV': 'SetOffsetXAnim SetOffsetYAnim SetOpacityAnim SetOffsetX SetOffsetY SetTransformObject SetTransformMatrix SetTransformParent SetBorderMode SetClipObject SetClipRect SetContent AddVisual RemoveVisual RemoveAllVisuals SetOpacity SetVisible SetWidth SetHeight SetTransform3D SetTransform3DMatrix GetVisualCollection RealClose SetTransformParent2'.split(),
  'dcS': 'BeginDraw EndDraw SuspendDraw ResumeDraw Scroll BeginDrawWithGutters BeginDrawWithClear HasValidPixels Resize CopySurface Trim'.split(),
  'dcF': 'CreateSurface CreateVirtualSurface'.split(), 'dcT': ['SetRoot'], 'dcP': 'MarkDirty ClearCallback RealClose CreateManipulationTransform'.split(),
  'dcI': 'HintSize SetCommitCompletionEvent TelemetrySetApplicationId GetCurrentBatchId GetFrameIdFromBatchId'.split(), 'dcG': 'EnableDebugCounters DisableDebugCounters'.split(), 'dcX': ['CreateCompositionSurfaceForDCompositionSurface'],

@@ -93,7 +93,8 @@ static InTls_ *in_tls(void) { InTls_ *p; if (g_in_tls == TLS_OUT_OF_INDEXES) { D
 static HWND in_site_target(HWND h) { WCHAR c[64];
   if (!h || !GetClassNameW(h, c, 64)) return NULL;
   if (!lstrcmpW(c, L"InputSiteWindowClass")) return h;
-  if (!lstrcmpW(c, L"Microsoft.UI.Content.DesktopChildSiteBridge")) return FindWindowExW(h, NULL, L"InputSiteWindowClass", NULL);
+  if (!lstrcmpW(c, L"Microsoft.UI.Content.DesktopChildSiteBridge") || !lstrcmpW(c, L"Microsoft.UI.Content.PopupWindowSiteBridge"))   /* popups: menus, flyouts */
+    return FindWindowExW(h, NULL, L"InputSiteWindowClass", NULL);
   return NULL; }
 static LRESULT CALLBACK in_getmsg_hook(int code, WPARAM wp, LPARAM lp)
 {

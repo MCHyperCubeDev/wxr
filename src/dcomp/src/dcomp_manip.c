@@ -150,7 +150,8 @@ static HRESULT sht_set(ShTarget *t, void *root)
     void *pv = NULL; HRESULT hr = comp_qi(t->vis, &DCIID_Visual, &pv); if (FAILED(hr)) return hr;
     if (t->root) { dcV_RemoveVisual(pv, t->root); ((IUnknown *)t->root)->lpVtbl->Release((IUnknown *)t->root); t->root = NULL; }
     hr = S_OK;
-    if (root) { hr = dcV_AddVisual(pv, root, !t->bottom, NULL); if (SUCCEEDED(hr)) { t->root = root; ((IUnknown *)root)->lpVtbl->AddRef((IUnknown *)root); } }
+    if (root) { hr = dcV_AddVisual(pv, root, !t->bottom, NULL); if (SUCCEEDED(hr)) { Visual *rv = dc_visual_from(root); t->root = root; ((IUnknown *)root)->lpVtbl->AddRef((IUnknown *)root);
+        if (rv && t->bottom) rv->backdrop = 1; if (t->bottom) comp_log("shared target %p: backdrop root %p -> visual %p (%s)\n", (void *)t, root, (void *)rv, rv ? g_cd[rv->o.cls].sname : "not a visual"); } }   /* the renderer treats this subtree as the system backdrop (popups: acrylic over Aero blur) */
     ((IUnknown *)pv)->lpVtbl->Release((IUnknown *)pv);
     comp_log("shared target %p: SetRoot(%p) -> %s child of shared visual %p 0x%08lX\n", (void *)t, root, t->bottom ? "bottom" : "top", (void *)t->vis, (unsigned long)hr);
     return hr;

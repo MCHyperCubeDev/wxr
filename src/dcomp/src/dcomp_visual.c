@@ -237,6 +237,22 @@ HRESULT STDMETHODCALLTYPE dcV_SetOffsetYAnim(void *This, void *anim) { float v; 
 HRESULT STDMETHODCALLTYPE dcV_SetOpacity(void *This, float v) { VIS(This)->opacity = v; INVALIDATE(OBJ_OF(This)); return S_OK; }
 HRESULT STDMETHODCALLTYPE dcV_SetVisible(void *This, BOOL v) { VIS(This)->visible = v ? 1 : 0; INVALIDATE(OBJ_OF(This)); return S_OK; }
 HRESULT STDMETHODCALLTYPE dcV_SetWidth(void *This, float v) { if (!finite_ok(v)) return E_INVALIDARG; VIS(This)->size.X = v; INVALIDATE(OBJ_OF(This)); return S_OK; }
+/* IDCompositionVisual3 slots 31/32 (MSVC orders overloads in reverse): SetTransform(IDCompositionTransform3D *) and SetTransform(const
+   D2D_MATRIX_4X4_F &). A 2D transform object is a Transform3D too, and WinUI 3 (FrameworkUdk) positions popup content with one this way;
+   a NULL clears it. Kept on the same 2D transform as SetTransformObject; a 3D-only object (not ours) is logged and ignored. */
+HRESULT STDMETHODCALLTYPE dcV_SetTransformObject(void *This, void *tf);
+HRESULT STDMETHODCALLTYPE dcV_SetTransformMatrix(void *This, const D2D_MATRIX_3X2_F *m);
+HRESULT STDMETHODCALLTYPE dcV_SetTransform3D(void *This, void *tf)
+{
+    if (tf && ((CView *)tf)->obj && ((HObj *)((CView *)tf)->obj)->cls != -1) return dc_stub("Visual3", 31, "SetTransform(3D transform object that is not a 2D transform) ignored", S_OK);
+    return dcV_SetTransformObject(This, tf);
+}
+HRESULT STDMETHODCALLTYPE dcV_SetTransform3DMatrix(void *This, const float *m)
+{
+    D2D_MATRIX_3X2_F t; if (!m) return E_POINTER;
+    t._11 = m[0]; t._12 = m[1]; t._21 = m[4]; t._22 = m[5]; t._31 = m[12]; t._32 = m[13];   /* the 2D part: x/y rows and the x/y translation */
+    return dcV_SetTransformMatrix(This, &t);
+}
 HRESULT STDMETHODCALLTYPE dcV_SetHeight(void *This, float v) { if (!finite_ok(v)) return E_INVALIDARG; VIS(This)->size.Y = v; INVALIDATE(OBJ_OF(This)); return S_OK; }
 HRESULT STDMETHODCALLTYPE dcV_SetBorderMode(void *This, int mode) { VIS(This)->borderMode = mode == 1 ? Windows_UI_Composition_CompositionBorderMode_Hard : Windows_UI_Composition_CompositionBorderMode_Inherit; INVALIDATE(OBJ_OF(This)); return S_OK; }   /* DCOMPOSITION_BORDER_MODE_HARD = 1 */
 HRESULT STDMETHODCALLTYPE dcV_RealClose(void *This) { (void)This; return S_OK; }
