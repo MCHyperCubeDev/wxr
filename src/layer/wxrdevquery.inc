@@ -244,9 +244,10 @@ __declspec(dllexport) NTSTATUS NTAPI RtlConvertDeviceFamilyInfoToString(PULONG f
 }
 /* RtlQueryPackageClaims and the GetCurrentPackage... / GetPackage... family live in wxrpackage.inc */
 static void log_callers(const char *tag);
+/* no logging here: CoreMessaging calls this holding its own lock, and a thread leaving the process waits for that lock inside the
+   loader, so anything that reaches the loader lock from here (logging does) hangs the app on close */
 __declspec(dllexport) NTSTATUS NTAPI NtQueryWnfStateData(PVOID a, PVOID b, PVOID c, PVOID d, PVOID e, PVOID f) {
-  (void)b;(void)c;(void)e; { static volatile LONG n; static unsigned long long seen[32]; static int ns; unsigned long long nm = a ? *(unsigned long long *)a : 0; int k, hit = 0; LONG cnt = InterlockedIncrement(&n);
-    for (k = 0; k < ns; k++) if (seen[k] == nm) hit = 1; if (!hit && ns < 32) { seen[ns++] = nm; slog("[wnf] NtQueryWnfStateData new state %016llX (bufsize %lu) call #%ld", nm, f ? *(ULONG *)f : 0, cnt); log_callers("wnf"); } }
+  (void)a;(void)b;(void)c;(void)e;
   /* no publisher exists for any WNF state here: report "never published" (change stamp 0, no data) */
   if (d) *(ULONG *)d = 0; if (f) *(ULONG *)f = 0; return STATUS_SUCCESS; }
 __declspec(dllexport) NTSTATUS NTAPI ZwQueryWnfStateData(PVOID a, PVOID b, PVOID c, PVOID d, PVOID e, PVOID f) { return NtQueryWnfStateData(a,b,c,d,e,f); }

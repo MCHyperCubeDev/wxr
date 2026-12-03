@@ -250,10 +250,13 @@ __declspec(dllexport) HRESULT WINAPI CoCreateInstanceFromApp(REFCLSID clsid, IUn
 
 
 /* log the module+offset of the first frames of the current stack (diagnostics for "who asked for that interface") */
+/* module names come from each image's export directory, not the loader: callers can hold locks a thread inside the loader waits on */
 static void log_callers(const char *tag) {
   void *fr[12]; USHORT n = CaptureStackBackTrace(1, 12, fr, NULL), i; char line[600]; int p = 0;
-  for (i = 0; i < n && p < 560; i++) { HMODULE m = NULL; char nm[MAX_PATH] = "?"; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)fr[i], &m);
-    if (m) { GetModuleFileNameA(m, nm, MAX_PATH); { char *s = strrchr(nm, '\\'); if (s) memmove(nm, s + 1, strlen(s)); } }
+  for (i = 0; i < n && p < 560; i++) { HMODULE m = NULL; char nm[64] = "?"; MEMORY_BASIC_INFORMATION mb;
+    if (VirtualQuery(fr[i], &mb, sizeof mb) && mb.Type == MEM_IMAGE) { BYTE *b = (BYTE *)mb.AllocationBase; IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+      DWORD ev = nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress; m = (HMODULE)b;
+      if (ev) lstrcpynA(nm, (char *)b + ((IMAGE_EXPORT_DIRECTORY *)(b + ev))->Name, sizeof nm); }
     p += _snprintf(line + p, 600 - p, " %s+0x%lx", nm, (unsigned long)((char *)fr[i] - (char *)m)); }
   line[p < 599 ? p : 599] = 0; slog("[stack] %s:%s", tag, line); }
 /* more user32 private entry points reached by CoreWindow / XAML (all "succeed": no touch hit-testing, no DWM resize synchronization here) */

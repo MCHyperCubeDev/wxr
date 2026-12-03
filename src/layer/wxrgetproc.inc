@@ -2,6 +2,30 @@
 
 /* Dynamic lookups: the image's DLLs GetProcAddress() Win8/10 functions at run time (not via the import table). Fall back to our own export of the same
    name, and log what is still missing so it can be implemented. */
+/* Win7's GetProcAddress takes the loader lock (Win10's does not). CoreMessaging looks functions up while it holds its own lock, and a
+   thread leaving the process waits for that lock from a TLS callback, inside the loader lock: closing an app hung on such a lookup
+   (NtUpdateWnfStateData from VxKex's KxNt, which only we export). So a name is first looked for in the module's export table directly:
+   when it is not there, the loader is not asked. System32 modules always are, since VxKex answers for their handles with its own DLLs. */
+static FARPROC wxr_gpa_find(HMODULE m, LPCSTR name, int *st) {   /* *st: 1 listed (returns it unless forwarded), 0 not listed, -1 cannot tell */
+  MEMORY_BASIC_INFORMATION mb; BYTE *b = (BYTE *)m; IMAGE_NT_HEADERS *nh; IMAGE_DATA_DIRECTORY *dd; IMAGE_EXPORT_DIRECTORY *ed; DWORD *nm; long lo, hi;
+  *st = -1;
+  if (!m || ((ULONG_PTR)m & 0xFFFF) || !VirtualQuery(m, &mb, sizeof mb) || mb.Type != MEM_IMAGE || mb.AllocationBase != (void *)m) return NULL;
+  nh = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew); dd = &nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+  *st = 0; if (!dd->VirtualAddress) return NULL;
+  ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress); nm = (DWORD *)(b + ed->AddressOfNames); lo = 0; hi = (long)ed->NumberOfNames - 1;
+  while (lo <= hi) { long mid = (lo + hi) / 2; int c = strcmp((const char *)(b + nm[mid]), name);
+    if (!c) { WORD ord = ((WORD *)(b + ed->AddressOfNameOrdinals))[mid]; DWORD rva = ord < ed->NumberOfFunctions ? ((DWORD *)(b + ed->AddressOfFunctions))[ord] : 0;
+      *st = 1; return rva && (rva < dd->VirtualAddress || rva >= dd->VirtualAddress + dd->Size) ? (FARPROC)(b + rva) : NULL; }   /* a forwarder: the loader resolves it */
+    if (c < 0) lo = mid + 1; else hi = mid - 1; }
+  return NULL; }
+static int wxr_gpa_exported(HMODULE m, LPCSTR name) { int st; wxr_gpa_find(m, name, &st); return st; }
+static int wxr_gpa_system_module(HMODULE m) {   /* mapped from the Win7 system directory (or cannot tell) */
+  BYTE fnb[1200]; WXRUS_ *us = (WXRUS_ *)fnb; SIZE_T got = 0; const WCHAR *p; int i, n;
+  if (!g_qvm || !g_wxr_sys7[0] || g_qvm(GetCurrentProcess(), m, 2 /* MemoryMappedFilenameInformation */, fnb, sizeof fnb - 2, &got) < 0 || !us->Buffer) return 1;
+  for (p = us->Buffer, i = 0, n = us->Length / 2; n > 0 && i < 3; p++, n--) if (*p == L'\\') i++;   /* past \Device\HarddiskVolumeN */
+  if (i < 3) return 1; p--; n++;
+  return n > lstrlenW(g_wxr_sys7 + 2) && !_wcsnicmp(p, g_wxr_sys7 + 2, lstrlenW(g_wxr_sys7 + 2)); }
+static FARPROC wxr_gpa_self(HMODULE self, LPCSTR name) { int st; FARPROC r = wxr_gpa_find(self, name, &st); return r || !st ? r : GetProcAddress(self, name); }
 /* exported as "GetProcAddress" through wxrsys.def (a function of that name would clash with the kernel32 declaration) */
 FARPROC WINAPI WxrGetProcAddress(HMODULE m, LPCSTR name) {
   FARPROC r; static HMODULE self; static LONG nmiss;
@@ -9,13 +33,13 @@ FARPROC WINAPI WxrGetProcAddress(HMODULE m, LPCSTR name) {
   /* XAML also loads d3d11.dll itself: D3D11CreateDevice must be ours (IDXGIDevice3 tear-off for Win10 d2d1) */
   if (name && (ULONG_PTR)name >= 0x10000 && (!strcmp(name, "RoGetActivationFactory") || !strcmp(name, "RoActivateInstance") || !strcmp(name, "D3D11CreateDevice"))) {
     if (!self) GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)WxrGetProcAddress, &self);
-    if (self && m != self && (r = GetProcAddress(self, name)) != NULL) { slog("[gpa] %s -> wxrsys (pseudo registry)", name); return r; } }
+    if (self && m != self && (r = wxr_gpa_self(self, name)) != NULL) return r; }
   /* WXR: a forced name asked for at run time gets ours as a static import would (CoreMessaging's RaiseFailFastException lookup - the old
      file patch of its api-ms-win-core-errorhandling string) */
   if (g_wxr_on && name && (ULONG_PTR)name >= 0x10000 && wxr_forced(name)) {
     if (!self) GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)WxrGetProcAddress, &self);
-    if (self && m != self && (r = GetProcAddress(self, name)) != NULL) { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 30) slog("[gpa] %s -> wxrsys (forced)", name); return r; } }
-  r = GetProcAddress(m, name); r = gi_wrap(m, name, r);
+    if (self && m != self && (r = wxr_gpa_self(self, name)) != NULL) return r; }
+  r = (ULONG_PTR)name >= 0x10000 && wxr_gpa_exported(m, name) == 0 && !wxr_gpa_system_module(m) ? NULL : GetProcAddress(m, name); r = gi_wrap(m, name, r);
 
   /* run-time lookup BY ORDINAL of a Win10 private export Win7's DLL lacks (WinUI 3's InputStateManager: user32 #2561
      EnableMouseInPointerForThread, fail-fast when NULL): translate through <root>\Layer\ordmap like the static binder does */
@@ -31,7 +55,7 @@ FARPROC WINAPI WxrGetProcAddress(HMODULE m, LPCSTR name) {
     else slog("[gpa] MISS %s!#%u (no ordmap entry, map file %s)", mp, (unsigned)(ULONG_PTR)name, have ? "found" : "missing"); }
   if (r || !name || (ULONG_PTR)name < 0x10000) return r;
   if (!self) GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)WxrGetProcAddress, &self);
-  if (self && m != self) { r = GetProcAddress(self, name); if (r) { slog("[gpa] %s -> wxrsys fallback", name); return r; } }
+  if (self && m != self) { r = wxr_gpa_self(self, name); if (r) return r; }
   if (g_wxr_on && self && m == self) { int k; for (k = 0; g_wxr_classic[k]; k++) { HMODULE hm = GetModuleHandleA(g_wxr_classic[k]); if (hm && (r = GetProcAddress(hm, name)) != NULL) return r; } return wxr_thunk("(contract stand-in)", name, 0); }   /* wxrsys standing in for an api set Win7 cannot load (wxr_module_for) */
   if (InterlockedIncrement(&nmiss) < 200) { char mn[MAX_PATH] = "?", *b; if (m) GetModuleFileNameA(m, mn, MAX_PATH); b = strrchr(mn, '\\'); slog("[gpa] MISS %s!%s", b ? b + 1 : mn, name); }
   SetLastError(ERROR_PROC_NOT_FOUND); return NULL;

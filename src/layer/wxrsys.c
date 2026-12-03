@@ -33,10 +33,13 @@ typedef LONG NTSTATUS;
 /* ---------------- logging ----------------
    Retail builds (build.ps1 retail, -DWXR_RETAIL) log nothing: slog returns before formatting, so wxrsys.log is never written. */
 static CRITICAL_SECTION g_cs; static int g_cs_init;
+/* <layer dir>\wxrsys.log, set once at process attach: slog runs inside other components' locks (CoreMessaging's while it reads WNF
+   state), so it must never take the loader lock itself (GetModuleHandleEx/GetModuleFileName do) */
+static char g_logpath[MAX_PATH];
 /* keeps the caller's last error: opening the log file sets ERROR_ALREADY_EXISTS, which turned CreateStateSubcontainer's "not found"
    into "already exists" (Clock's ApplicationData containers could not be created) */
 static void slog(const char *fmt, ...) {
-  static LONG n; char b[512]; va_list ap; FILE *f; char path[MAX_PATH]; char *p; DWORD le;
+  static LONG n; char b[512]; va_list ap; FILE *f; char path[MAX_PATH]; DWORD le;
 #ifdef WXR_RETAIL
   (void)fmt; return;
 #endif
@@ -44,8 +47,8 @@ static void slog(const char *fmt, ...) {
   if (InterlockedIncrement(&n) > 40000) return;
   va_start(ap, fmt); _vsnprintf(b, sizeof b - 1, fmt, ap); va_end(ap); b[sizeof b - 1] = 0;
   if (!strncmp(b, "[shell]", 7) || !strncmp(b, "[win]", 5) || !strncmp(b, "[rgaf]", 6)) { char d[560]; _snprintf(d, sizeof d - 2, "%s\n", b); OutputDebugStringA(d); }   /* shows up inline in wxrrun's log */
-  { HMODULE self = NULL; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)slog, &self);
-    GetModuleFileNameA(self, path, MAX_PATH); p = strrchr(path, '\\'); if (p) *p = 0; strcat(path, "\\wxrsys.log"); }
+  if (!g_logpath[0]) { SetLastError(le); return; }
+  lstrcpynA(path, g_logpath, MAX_PATH);
   { static DWORD t0; DWORD t = GetTickCount(); if (!t0) t0 = t; t -= t0;   /* "[pid/tid] s.mmm text": time since the process's first log line */
     f = fopen(path, "a"); if (f) { fprintf(f, "[%lu/%lu] %lu.%03lu %s\n", GetCurrentProcessId(), GetCurrentThreadId(), t / 1000, t % 1000, b); fclose(f); } }
   SetLastError(le);
@@ -120,7 +123,9 @@ __declspec(dllexport) BOOL WINAPI NtUserCreateActivationObject(int kind, void *i
 __declspec(dllexport) BOOL WINAPI NtUserConfigureActivationObject(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return TRUE; }
 __declspec(dllexport) BOOL WINAPI NtUserDestroyActivationObject(void *h) { (void)h; return TRUE; }
 __declspec(dllexport) void *WINAPI GetManagedRuntimeService(const GUID *id, void *arg) { (void)id; (void)arg; RaiseException(0x505, 0, 0, NULL); return NULL; }
-BOOL WINAPI DllMain(HINSTANCE h, DWORD r, LPVOID x) { (void)x; if (r == DLL_PROCESS_ATTACH) { g_self = h; wxr_start(h); } return TRUE; }
+BOOL WINAPI DllMain(HINSTANCE h, DWORD r, LPVOID x) { (void)x; if (r == DLL_PROCESS_ATTACH) { char *s; g_self = h;
+    if (GetModuleFileNameA(h, g_logpath, MAX_PATH - 12) && (s = strrchr(g_logpath, '\\'))) strcpy(s, "\\wxrsys.log"); else g_logpath[0] = 0;
+    wxr_start(h); } return TRUE; }
 
 
 
