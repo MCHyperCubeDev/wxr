@@ -68,6 +68,45 @@ static BOOL popup_alpha(HWND h)
    fallback colour. Win10 blurs what is behind the window under it; here Win7's own glass blur does that: the backdrop is drawn as a
    translucent tint (POPUP_TINT) and the blur region follows the box it was drawn in (its clips: the menu body, without the shadow margin). */
 #define POPUP_TINT 0.55f
+/* main windows (Mica's place): the backdrop shows behind transparent pages (Settings), dialogs' smoke and the title band; stronger, for text */
+#define MAIN_TINT 0.70f
+/* a size-less, brushless visual with a system backdrop root at most three levels below it */
+static int leads_to_backdrop(Visual *v, int depth)
+{
+    int i; Container *c;
+    if (v->backdrop) return 1;
+    if (depth <= 0 || !comp_is_a(v->o.cls, CLS_ContainerVisual)) return 0;
+    c = (Container *)v; for (i = 0; i < c->nkids; i++) if (leads_to_backdrop(c->kids[i], depth - 1)) return 1;
+    return 0;
+}
+/* A window that asked DWM for a system backdrop (wxrsys DwmSetWindowAttribute 38: Aero glass over its client area) can hold child windows
+   this compositor does not draw - Notepad 11's editor (RichEditD2DPT: Direct2D through GDI) - and GDI writes no alpha: inside glass its
+   black text vanished and dark backgrounds turned see-through (the colour is added to the glass). The glass margins therefore stop at the
+   box of those children (margins run in from the window edges), and cover everything again while they are hidden (Settings, dialogs). */
+typedef struct { HWND top; RECT box; int any; } GlassScan;
+static BOOL CALLBACK glass_child(HWND h, LPARAM lp)
+{
+    GlassScan *g = (GlassScan *)lp; RECT r;
+    if (GetParent(h) != g->top || !IsWindowVisible(h) || GetPropW(h, PROP_TARGET) || !GetWindowRect(h, &r) || r.right - r.left < 8 || r.bottom - r.top < 8) return TRUE;
+    MapWindowPoints(NULL, g->top, (POINT *)&r, 2);
+    if (!g->any) g->box = r; else UnionRect(&g->box, &g->box, &r);
+    g->any = 1; return TRUE;
+}
+static void glass_margins(DTarget *t)
+{
+    typedef struct { int l, r, t, b; } M_; typedef HRESULT (WINAPI *X)(HWND, const M_ *); static X x; static LONG looked;
+    HWND top = t->hwnd ? GetAncestor(t->hwnd, GA_ROOT) : NULL; ULONG_PTR sb; GlassScan g; RECT cr; M_ m; ULONG_PTR key;
+    if (!top || (sb = (ULONG_PTR)GetPropW(top, L"wxr.sysbackdrop")) < 3 || sb > 5 || !GetClientRect(top, &cr)) return;
+    memset(&g, 0, sizeof g); g.top = top; EnumChildWindows(top, glass_child, (LPARAM)&g);
+    if (!g.any) { m.l = m.r = m.t = m.b = -1; }
+    else { m.l = g.box.left > 0 ? g.box.left : 0; m.t = g.box.top > 0 ? g.box.top : 0; m.r = cr.right - g.box.right > 0 ? cr.right - g.box.right : 0; m.b = cr.bottom - g.box.bottom > 0 ? cr.bottom - g.box.bottom : 0; }
+    key = ((ULONG_PTR)(m.l & 0xFFF) << 36) | ((ULONG_PTR)(m.t & 0xFFF) << 24) | ((ULONG_PTR)(m.r & 0xFFF) << 12) | (ULONG_PTR)(m.b & 0xFFF) | ((ULONG_PTR)1 << 50);
+    if ((ULONG_PTR)GetPropW(top, L"wxr.glassmargins") == key) return;
+    if (!InterlockedExchange(&looked, 1)) { HMODULE dm = LoadLibraryW(L"dwmapi.dll"); x = dm ? (X)GetProcAddress(dm, "DwmExtendFrameIntoClientArea") : NULL; }
+    if (!x) return;
+    SetPropW(top, L"wxr.glassmargins", (HANDLE)key);
+    { HRESULT hr = x(top, &m); static LONG nl; if (InterlockedIncrement(&nl) <= 20) comp_log("glass %p: margins l%d t%d r%d b%d (%s) -> 0x%08lX\n", (void *)top, m.l, m.t, m.r, m.b, g.any ? "around non-composited children" : "whole client", (unsigned long)hr); }
+}
 static void popup_blur(DTarget *t)
 {
     typedef struct { DWORD dwFlags; BOOL fEnable; HRGN hRgnBlur; BOOL fTransitionOnMaximized; } BB;
@@ -452,10 +491,11 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
     if (v->parentForTransform && v->parentForTransform != v->parent) { float tw, th; pm = world_of(t, v->parentForTransform, 0, &tw, &th); pw = tw; ph = th; }
     lm = visual_local_matrix(v, 0, 0, pw, ph, &ew, &eh); world = mat_mul(lm, pm); op = popacity * v->opacity;
     if (op <= 0.0f) return;
-    /* popups: dcomp (interop) visuals have no size and do not bound what they hold. A size-less, brushless one passes its parent's box on,
-       and so does a WinRT one hung under one (the shared visual the system backdrop attaches to): the backdrop colour (RelativeSize 1) filled 0 x 0 */
-    if (t->popup && ew <= 0 && eh <= 0 && v->size.X == 0 && v->size.Y == 0 && v->relSize.X == 0 && v->relSize.Y == 0 && (v->dcx || (v->parent && v->parent->dcx))
-        && !(comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush)) { ew = pw; eh = ph; }
+    /* dcomp (interop) visuals have no size and do not bound what they hold. On the way down to a system backdrop a size-less, brushless one
+       passes its parent's box on, and so does a WinRT one hung under one (the shared visual the backdrop attaches to): the backdrop colour
+       (RelativeSize 1) filled 0 x 0 - WinUI 3 menus were see-through, Notepad's Settings page and the area behind its dialogs showed nothing */
+    if (ew <= 0 && eh <= 0 && v->size.X == 0 && v->size.Y == 0 && v->relSize.X == 0 && v->relSize.Y == 0 && (v->dcx || (v->parent && v->parent->dcx))
+        && !(comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush) && leads_to_backdrop(v, 3)) { ew = pw; eh = ph; }
     /* a dcomp content visual (IDCompositionVisual::SetContent) has no size of its own: its box is the content's. Without this the cull below
        took it for an empty box and never drew it (WinUI 3: the lifted compositor's whole frame is one such visual - the window stayed black) */
     if ((ew <= 0 || eh <= 0) && v->dcx && v->dcx->surfbrush && comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush == v->dcx->surfbrush) {
@@ -481,13 +521,14 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
         D2D1_RECT_F bw = dev_bbox(&world, 0, 0, ew, eh);
         if (bw.right - bw.left > 3.0f * (float)t->w) self = 0; }
     pushed = push_clip(t, v, world, ew, eh, &layer, &geo);
+    if (v->backdrop) t->bd++;
     if (t->popup) {   /* the clips' device box (and corner radius), for the backdrop's blur region */
-        D2D1_RECT_F gb; if (v->backdrop) t->bd++;
+        D2D1_RECT_F gb;
         if (geo && SUCCEEDED(ID2D1Geometry_GetBounds(geo, NULL, &gb))) { if (gb.left > t->clipbox.left) t->clipbox.left = gb.left; if (gb.top > t->clipbox.top) t->clipbox.top = gb.top;
             if (gb.right < t->clipbox.right) t->clipbox.right = gb.right; if (gb.bottom < t->clipbox.bottom) t->clipbox.bottom = gb.bottom;
             { CObj *cg = v->clip->cls == CLS_CompositionGeometricClip ? ((GeoClip *)v->clip)->geo : NULL; if (cg && cg->cls == CLS_CompositionRoundedRectangleGeometry && ((RRectGeo *)cg)->radius.X > 0) t->cliprad = ((RRectGeo *)cg)->radius.X; } }
     }
-    if (self && t->bd && comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush) {   /* popup backdrop: a tint over Aero blur */
+    if (self && t->bd && t->popup && comp_is_a(v->o.cls, CLS_SpriteVisual) && ((Sprite *)v)->brush) {   /* popup backdrop: a tint over Aero blur */
         D2D1_RECT_F sb = dev_bbox(&world, 0, 0, ew, eh);
         if (sb.left < t->clipbox.left) sb.left = t->clipbox.left; if (sb.top < t->clipbox.top) sb.top = t->clipbox.top; if (sb.right > t->clipbox.right) sb.right = t->clipbox.right; if (sb.bottom > t->clipbox.bottom) sb.bottom = t->clipbox.bottom;
         if (sb.right > sb.left && sb.bottom > sb.top) {
@@ -500,7 +541,7 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
         DCB_SetTransform(rt, &wm);
         DCB_SetAntialiasMode(rt, v->borderMode == Windows_UI_Composition_CompositionBorderMode_Hard ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (((Sprite *)v)->brush) g_pf.sprites++;
-        fill_sprite(t, (Sprite *)v, ew, eh, t->bd ? op * POPUP_TINT : op);
+        fill_sprite(t, (Sprite *)v, ew, eh, t->bd ? op * (t->popup ? POPUP_TINT : MAIN_TINT) : op);
     }
     if (self && v->o.cls == CLS_ShapeVisual) {
         PCol *pc = (PCol *)((ShapeVisual *)v)->shapes; UINT32 k; PF_T0; if (pc) for (k = 0; k < pc->n; k++) draw_shape(t, pc->s[k], world, op); PF_T1(ms_shape);
@@ -550,7 +591,7 @@ static void draw_scene_under(DTarget *t, ID2D1DeviceContext *dc)
 {
     RECT me, r; HWND s; int n = 0;
     if (!t->hwnd || !(GetWindowLongW(t->hwnd, GWL_STYLE) & WS_CHILD) || !GetWindowRect(t->hwnd, &me)) return;
-    for (s = GetWindow(t->hwnd, GW_HWNDLAST); s && s != t->hwnd && n < 4; s = GetWindow(s, GW_HWNDPREV)) {   /* bottom-most first, up to this window */
+    for (s = GetWindow(t->hwnd, GW_HWNDLAST); s && s != t->hwnd && n < 16; s = GetWindow(s, GW_HWNDPREV)) {   /* bottom-most first, up to this window */
         DTarget *u = (DTarget *)GetPropW(s, PROP_TARGET); Visual *root; Mat m = mat_id(); ID2D1DeviceContext *save; D2D1_RECT_F cull;
         if (!u || u == t || !IsWindowVisible(s) || !GetWindowRect(s, &r) || r.right <= me.left || r.left >= me.right || r.bottom <= me.top || r.top >= me.bottom) continue;
         root = u->root; if (!root && !u->root_explicit) root = pick_root(u); if (!root) continue;
@@ -560,6 +601,18 @@ static void draw_scene_under(DTarget *t, ID2D1DeviceContext *dc)
         draw_visual(u, root, (float)u->w, (float)u->h, m, 1.0f);
         u->rt = save; u->cull = cull; n++;
         { static LONG nl; if (InterlockedIncrement(&nl) <= 4) comp_log("target %p (hwnd %p): drew sibling target %p (hwnd %p) underneath at %.0f,%.0f\n", (void *)t, (void *)t->hwnd, (void *)u, (void *)s, m.e, m.f); } }
+}
+/* a child target wholly covered by a visible sibling target above it (WinUI 3's dialog layer over the tab strip, toolbar and page): that
+   sibling draws this one underneath itself (draw_scene_under). Win7 child windows are opaque and these have no WS_CLIPSIBLINGS, so a
+   present of the covered one painted over the dialog until it repainted - flicker whenever hover redrew a control underneath. Its frames
+   are not presented; the covering sibling repaints instead. */
+static HWND covering_sibling(DTarget *t)
+{
+    RECT me, r, x; HWND s;
+    if (!t->hwnd || !(GetWindowLongW(t->hwnd, GWL_STYLE) & WS_CHILD) || !GetWindowRect(t->hwnd, &me)) return NULL;
+    for (s = GetWindow(t->hwnd, GW_HWNDPREV); s; s = GetWindow(s, GW_HWNDPREV))
+        if (GetPropW(s, PROP_TARGET) && IsWindowVisible(s) && GetWindowRect(s, &r) && IntersectRect(&x, &r, &me) && EqualRect(&x, &me)) return s;
+    return NULL;
 }
 /* after a child target presents: overlapping child targets ABOVE it repaint, so they stay on top (no WS_CLIPSIBLINGS: the content window
    must keep drawing under the transparent title-bar windows) */
@@ -578,6 +631,16 @@ static void draw_scene(DTarget *t, ID2D1DeviceContext *dc, UINT w, UINT h)
     t->cull.left = 0; t->cull.top = 0; t->cull.right = (float)w; t->cull.bottom = (float)h;
     t->clipbox = t->cull; t->bd = 0; t->cliprad = 0; t->bdrad = 0; memset(&t->bdbox, 0, sizeof t->bdbox);
     DCB_SetTransform(dc, &id); DCB_Clear(dc, &clear);
+    /* a system backdrop requested through DWM (Mica: wxrsys DwmSetWindowAttribute 38 made the window Aero glass): Mica's fallback colour as
+       a tint under the content, so pages that are transparent over it (Notepad's Settings, the area behind its dialogs) stay readable */
+    /* WinUI 3 puts pages and dialogs in child islands (DesktopChildSiteBridge) that span the window: those carry the tint too */
+    if (t->hwnd && !t->popup && t->solid) { HWND top = t->hwnd; ULONG_PTR sb; RECT pc, me;
+        if (GetWindowLongW(t->hwnd, GWL_STYLE) & WS_CHILD) { top = GetAncestor(t->hwnd, GA_ROOT); GetClientRect(top, &pc); GetWindowRect(t->hwnd, &me);
+            if (me.right - me.left < pc.right - 2 || (me.bottom - me.top) * 4 < pc.bottom * 3) top = NULL; }   /* full width, 3/4 of the height or more (pages, dialogs: not the tab strip, toolbar or status bar) */
+        sb = top ? (ULONG_PTR)GetPropW(top, L"wxr.sysbackdrop") : 0;
+        if (sb >= 3 && sb <= 5) { int dark = (ULONG_PTR)GetPropW(top, L"wxr.darkmode") != 1; D2D1_RECT_F rc = { 0, 0, (float)w, (float)h };
+            D2D1_COLOR_F k; k.r = k.g = k.b = dark ? 0x20 / 255.0f : 0xF3 / 255.0f; k.a = MAIN_TINT;
+            ID2D1SolidColorBrush_SetColor(t->solid, &k); DCB_FillRectangle(dc, &rc, (ID2D1Brush *)t->solid); } }
     draw_scene_under(t, dc); DCB_SetTransform(dc, &id);
     if (!root && !t->root_explicit) root = pick_root(t);
     if (root) draw_visual(t, root, (float)w, (float)h, m, 1.0f);
@@ -649,7 +712,7 @@ static void dc_request_paint(HWND h) { InvalidateRect(h, NULL, FALSE); }
 void dc_dev_lock(int on);   /* dcomp_obj.c: the rendering device's D3D lock, held across a frame */
 static void target_render(DTarget *t)
 {
-    Compositor *c = (Compositor *)t->o.comp; HRESULT hr; static LONG nrender;
+    Compositor *c = (Compositor *)t->o.comp; HRESULT hr; static LONG nrender; HWND cover;
     LONG k = InterlockedIncrement(&nrender);
     if (k <= 3 || k % 200 == 0) {
         int nv = 0, nspr = 0, nb = 0, ns = 0, nh = 0; if (t->root) tree_stats(t->root, &nv, &nspr, &nb, &ns, &nh);
@@ -678,6 +741,7 @@ static void target_render(DTarget *t)
     { WCHAR p2[MAX_PATH]; static LONG small; if (t->w < 400 && t->root && t->w && GetEnvironmentVariableW(L"WXR_DCOMP_TREE_SMALL", p2, MAX_PATH) && InterlockedIncrement(&small) == 20) { FILE *f2 = _wfopen(p2, L"w"); if (f2) { tree_dump(f2, t->root, 0); fclose(f2); } } }
 #endif
     if (!t->hwnd || !ensure_rt(t)) { if (k <= 3) comp_log("render #%ld: no render target (hwnd %p)\n", k, (void *)t->hwnd); return; }
+    cover = covering_sibling(t);
     EnterCriticalSection(&g_dc_lock);
     { LARGE_INTEGER q0, q1, q2, q3, q4; memset(&g_pf, 0, sizeof g_pf); QueryPerformanceCounter(&q0);
     c->rendering++; c->dc_pending = 0; comp_tick(&c->o);
@@ -699,12 +763,14 @@ static void target_render(DTarget *t)
     c->rendering--;
     LeaveCriticalSection(&g_dc_lock);
     if (!t->sc) dc_dev_lock(0);
-    if (t->sc) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = IDXGISwapChain1_Present(t->sc, 1, 0); dc_dev_lock(0); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1); if (FAILED(hr) && k <= 200) comp_log("Present failed 0x%08lX\n", (unsigned long)hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { comp_log("device removed/reset (0x%08lX)\n", (unsigned long)hr); release_rt(t); }
+    if (t->sc && cover) { dc_dev_lock(0); InvalidateRect(cover, NULL, FALSE); }
+    else if (t->sc) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = IDXGISwapChain1_Present(t->sc, 1, 0); dc_dev_lock(0); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1); if (FAILED(hr) && k <= 200) comp_log("Present failed 0x%08lX\n", (unsigned long)hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { comp_log("device removed/reset (0x%08lX)\n", (unsigned long)hr); release_rt(t); }
       else if (SUCCEEDED(hr)) {   /* the WXR shell's splash screen leaves once the app's frames arrive (wxrsys WxrFramePresented) */
         static void (WINAPI *fp)(HWND); static LONG looked;
         if (!InterlockedExchange(&looked, 1)) { HMODULE u = GetModuleHandleA("wxrsys.dll"); fp = u ? (void (WINAPI *)(HWND))GetProcAddress(u, "WxrFramePresented") : NULL; }
         if (fp) fp(t->hwnd); repaint_children_above(t); } }
     if (t->sc && t->popup) popup_blur(t);   /* outside every lock: DWM can call back into the popup's thread */
+    if (t->sc && !t->popup) glass_margins(t);
     comp_batch_fire(&c->o);
     if (c->dirty) { c->dirty = 0; if (!comp_has_active(&c->o) && IsWindow(t->hwnd)) dc_request_paint(t->hwnd); }
     ensure_timer(t, comp_has_active(&c->o));

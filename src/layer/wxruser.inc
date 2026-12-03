@@ -91,9 +91,18 @@ __declspec(dllexport) DWORD WINAPI PowerSettingRegisterNotification(const GUID *
 /* DwmSetWindowAttribute (forced): Win7's DWM knows attributes 1..14 and fails the rest with E_INVALIDARG. Win8+/Win11 ones are
    appearance requests (17 USE_HOSTBACKDROPBRUSH - WinUI 3's Theming_TryEnableHostBackdropBrush, whose failure broke the Gallery's
    Window.SystemBackdrop assignment; 19/20 dark mode; 33 corner preference; 34-36 border/caption/text colour; 38 system backdrop):
-   accepted and ignored. */
+   accepted and ignored, except 38 and 20: a system backdrop (Mica 2, acrylic 3, tabbed 4: Win11's DWM draws it behind the window, and
+   pages such as Notepad's Settings are transparent over it) becomes Aero glass over the whole client area, and the window carries
+   "wxr.sysbackdrop" (type + 1) and "wxr.darkmode" (2 dark, 1 light) for dcomp, which draws a Mica-coloured tint under the content. */
 __declspec(dllexport) HRESULT WINAPI DwmSetWindowAttribute(HWND h, DWORD attr, const void *v, DWORD cb) {
   typedef HRESULT (WINAPI *F)(HWND, DWORD, const void *, DWORD); static F f;
+  if (attr == 20 && v && cb >= 4) SetPropW(h, L"wxr.darkmode", (HANDLE)(ULONG_PTR)(*(const DWORD *)v ? 2 : 1));
+  if (attr == 38 && v && cb >= 4) { DWORD t = *(const DWORD *)v; typedef struct { int l, r, t, b; } M_; typedef HRESULT (WINAPI *X)(HWND, const M_ *); static X x; M_ m = { -1, -1, -1, -1 };
+    SetPropW(h, L"wxr.sysbackdrop", (HANDLE)(ULONG_PTR)(t + 1));
+    RemovePropW(h, L"wxr.glassmargins");   /* dcomp's cached margins: the -1 below replaces them, dcomp sets them again on its next frame */
+    if (!x) { HMODULE dm = LoadLibraryW(L"dwmapi.dll"); x = dm ? (X)GetProcAddress(dm, "DwmExtendFrameIntoClientArea") : NULL; }
+    if (t >= 2 && t <= 4 && x) { HRESULT hr = x(h, &m); slog("[dwm] system backdrop %lu on %p: Aero glass over the client area (0x%08lX)", t, (void *)h, (unsigned long)hr); }
+    InvalidateRect(h, NULL, FALSE); return S_OK; }
   if (attr >= 15) { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 10) slog("[dwm] DwmSetWindowAttribute(%p, %lu) ignored (newer than Win7)", (void *)h, attr); return S_OK; }
   if (!f) { HMODULE m = LoadLibraryW(L"dwmapi.dll"); f = m ? (F)GetProcAddress(m, "DwmSetWindowAttribute") : NULL; } if (!f) return E_NOTIMPL;
   return f(h, attr, v, cb); }
