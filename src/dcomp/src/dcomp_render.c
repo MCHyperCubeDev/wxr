@@ -10,6 +10,7 @@ struct DTarget {
     CObj o; HWND hwnd; BOOL topmost; Visual *root; WNDPROC oldproc; BOOL subclassed; BOOL root_explicit;
     IDXGISwapChain1 *sc; ID2D1DeviceContext *rt; ID2D1Bitmap1 *back; ID2D1SolidColorBrush *solid; UINT w, h; BOOL timer; BOOL in_paint; CView dct; double last_present_ms;
     BOOL popup; RECT blur; float blurrad;   /* popups: per-pixel alpha; the Aero blur region now set */
+    ID3D11Texture2D *gtex, *gstage; HDC gdc; HBITMAP gdib; HGDIOBJ gold; void *gbits;   /* GDI fallback (no swap chain): see gdi_create */
     int bd; D2D1_RECT_F bdbox, clipbox; float bdrad, cliprad;   /* while drawing: inside the system backdrop; its device box this frame; the clips' box/radius */
     D2D1_RECT_F cull;                  /* while drawing: the device rectangle anything visible must touch (target bounds narrowed by the clips above) */
 };
@@ -25,6 +26,52 @@ static void release_rt(DTarget *t)
     if (t->rt) { ID2D1DeviceContext_SetTarget(t->rt, NULL); UREL(t->rt); t->rt = NULL; }
     if (t->back) { UREL(t->back); t->back = NULL; }
     if (t->sc) { IDXGISwapChain1_Release(t->sc); t->sc = NULL; }
+    if (t->gtex) { ID3D11Texture2D_Release(t->gtex); t->gtex = NULL; }
+    if (t->gstage) { ID3D11Texture2D_Release(t->gstage); t->gstage = NULL; }
+    if (t->gdc) { if (t->gold) SelectObject(t->gdc, t->gold); DeleteDC(t->gdc); t->gdc = NULL; }
+    if (t->gdib) { DeleteObject(t->gdib); t->gdib = NULL; }
+    t->gold = NULL; t->gbits = NULL;
+}
+/* GDI fallback (contributed in PR #4): where CreateSwapChainForHwnd fails (seen on virtual machines without a usable DXGI output), D2D draws
+   into a plain texture, each frame is read back through a staging copy into a DIB section and BitBlt to the window. Opaque only: no
+   per-pixel alpha, so no glass or popup blur; and a GPU-to-CPU copy per frame. */
+static HRESULT gdi_create(DTarget *t)
+{
+    DcDev *d = dc_dev(); D3D11_TEXTURE2D_DESC td; IDXGISurface *surf = NULL; D2D1_BITMAP_PROPERTIES1 bp; BITMAPINFO bi; D2D1_COLOR_F white = { 1, 1, 1, 1 }; HRESULT hr;
+    memset(&td, 0, sizeof td); td.Width = t->w; td.Height = t->h; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    hr = ID3D11Device_CreateTexture2D(d->d3d, &td, NULL, &t->gtex);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(d->d3d, &td, NULL, &t->gstage);
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(t->gtex, &IID_IDXGISurface, (void **)&surf);
+    if (SUCCEEDED(hr)) { memset(&bp, 0, sizeof bp); bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        bp.dpiX = bp.dpiY = 96; bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET; hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(t->rt, surf, &bp, &t->back); }
+    if (surf) IDXGISurface_Release(surf);
+    if (SUCCEEDED(hr)) ID2D1DeviceContext_SetTarget(t->rt, (void *)t->back);
+    memset(&bi, 0, sizeof bi); bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = (LONG)t->w; bi.bmiHeader.biHeight = -(LONG)t->h;   /* top-down, as the texture */
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    if (SUCCEEDED(hr) && !(t->gdc = CreateCompatibleDC(NULL))) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr) && !(t->gdib = CreateDIBSection(t->gdc, &bi, DIB_RGB_COLORS, &t->gbits, NULL, 0))) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) t->gold = SelectObject(t->gdc, t->gdib);
+    if (SUCCEEDED(hr) && !t->solid) hr = DCB_CreateSolidColorBrush(t->rt, &white, NULL, &t->solid);
+    return hr;
+}
+static HRESULT gdi_readback(DTarget *t)   /* under the device lock: the immediate context */
+{
+    DcDev *d = dc_dev(); ID3D11DeviceContext *ctx = NULL; D3D11_MAPPED_SUBRESOURCE map; UINT y; HRESULT hr;
+    if (!d || !t->gtex || !t->gstage || !t->gbits) return E_UNEXPECTED;
+    ID3D11Device_GetImmediateContext(d->d3d, &ctx); if (!ctx) return E_FAIL;
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)t->gstage, (ID3D11Resource *)t->gtex);
+    hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)t->gstage, 0, D3D11_MAP_READ, 0, &map);
+    if (SUCCEEDED(hr)) { for (y = 0; y < t->h; y++) memcpy((BYTE *)t->gbits + (SIZE_T)y * t->w * 4, (BYTE *)map.pData + (SIZE_T)y * map.RowPitch, (SIZE_T)t->w * 4);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)t->gstage, 0); }
+    ID3D11DeviceContext_Release(ctx); return hr;
+}
+static HRESULT gdi_blt(DTarget *t)
+{
+    HRESULT hr = S_OK; HDC dc = GetDC(t->hwnd); if (!dc) return HRESULT_FROM_WIN32(GetLastError());
+    if (!BitBlt(dc, 0, 0, (int)t->w, (int)t->h, t->gdc, 0, 0, SRCCOPY)) hr = HRESULT_FROM_WIN32(GetLastError());
+    ReleaseDC(t->hwnd, dc); return hr;
 }
 static HRESULT bind_backbuffer(DTarget *t)
 {
@@ -129,7 +176,12 @@ static BOOL ensure_rt(DTarget *t)
     memset(&sd, 0, sizeof sd); sd.Width = t->w; sd.Height = t->h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 1;
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD; sd.Scaling = DXGI_SCALING_STRETCH; sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;      /* Win7 platform update: bitblt model only (no flip) */
     hr = IDXGIFactory2_CreateSwapChainForHwnd(d->dxf, (IUnknown *)d->d3d, t->hwnd, &sd, NULL, NULL, &t->sc);
-    if (FAILED(hr)) { comp_log("CreateSwapChainForHwnd failed 0x%08lX\n", (unsigned long)hr); t->sc = NULL; return FALSE; }
+    if (FAILED(hr)) { static LONG nl; t->sc = NULL;   /* no swap chain for this window: the GDI fallback */
+        if (InterlockedIncrement(&nl) <= 5) comp_log("CreateSwapChainForHwnd failed 0x%08lX: GDI present for %p\n", (unsigned long)hr, (void *)t->hwnd);
+        hr = ID2D1Device_CreateDeviceContext(d->d2d, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &t->rt);
+        if (SUCCEEDED(hr)) hr = gdi_create(t);
+        if (FAILED(hr)) { comp_log("GDI target failed 0x%08lX\n", (unsigned long)hr); release_rt(t); return FALSE; }
+        return TRUE; }
     IDXGIFactory2_MakeWindowAssociation(d->dxf, t->hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     t->popup = popup_alpha(t->hwnd); SetRectEmpty(&t->blur);
     hr = ID2D1Device_CreateDeviceContext(d->d2d, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &t->rt);
@@ -139,7 +191,8 @@ static BOOL ensure_rt(DTarget *t)
 }
 static void resize_rt(DTarget *t, UINT w, UINT h)
 {
-    HRESULT hr; if (!t->sc || !t->rt) { t->w = w; t->h = h; return; }
+    HRESULT hr; if (t->gtex) { release_rt(t); t->w = w; t->h = h; return; }   /* GDI fallback: made again at the new size on the next frame */
+    if (!t->sc || !t->rt) { t->w = w; t->h = h; return; }
     ID2D1DeviceContext_SetTarget(t->rt, NULL); if (t->back) { UREL(t->back); t->back = NULL; }
     hr = IDXGISwapChain1_ResizeBuffers(t->sc, 0, w, h, DXGI_FORMAT_UNKNOWN, 0); t->w = w; t->h = h;
     if (SUCCEEDED(hr)) hr = bind_backbuffer(t);
@@ -778,7 +831,13 @@ static void target_render(DTarget *t)
     if (hr == (HRESULT)0x8899000C) release_rt(t); else if (FAILED(hr)) comp_log("EndDraw failed 0x%08lX\n", (unsigned long)hr);
     c->rendering--;
     LeaveCriticalSection(&g_dc_lock);
-    if (!t->sc) dc_dev_lock(0);
+    if (!t->sc && t->gtex && SUCCEEDED(hr)) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = gdi_readback(t); dc_dev_lock(0);
+        if (SUCCEEDED(hr)) hr = gdi_blt(t); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1);
+        if (FAILED(hr)) { if (k <= 200) comp_log("GDI present failed 0x%08lX\n", (unsigned long)hr); }
+        else { static void (WINAPI *fp)(HWND); static LONG looked;   /* as after Present: the splash screen leaves */
+            if (!InterlockedExchange(&looked, 1)) { HMODULE u = GetModuleHandleA("wxrsys.dll"); fp = u ? (void (WINAPI *)(HWND))GetProcAddress(u, "WxrFramePresented") : NULL; }
+            if (fp) fp(t->hwnd); repaint_children_above(t); } }
+    else if (!t->sc) dc_dev_lock(0);
     if (t->sc && cover) { dc_dev_lock(0); InvalidateRect(cover, NULL, FALSE); }
     else if (t->sc) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = IDXGISwapChain1_Present(t->sc, 1, 0); dc_dev_lock(0); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1); if (FAILED(hr) && k <= 200) comp_log("Present failed 0x%08lX\n", (unsigned long)hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { comp_log("device removed/reset (0x%08lX)\n", (unsigned long)hr); release_rt(t); }
       else if (SUCCEEDED(hr)) {   /* the WXR shell's splash screen leaves once the app's frames arrive (wxrsys WxrFramePresented) */
