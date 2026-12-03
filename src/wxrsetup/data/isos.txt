@@ -1,3 +1,6 @@
 # WXR setup: Windows 10 images that "wxrsetup extract" accepts.
 # <build>.<revision>  <architecture>  <description>      (from the image XML: VERSION/BUILD, VERSION/SPBUILD, ARCH 9 = x64)
-19041.3803  x64  Windows 10 22H2 (19045.3803), Media Creation Tool ISO, December 2023
+# A revision of * accepts every revision of that build.
+# 22H2 images usually report build 19041 (the 22H2 enablement package is inside); some report 19045. Tested: 19041.3803.
+19041.*  x64  Windows 10 22H2 (19045.x), Media Creation Tool ISO
+19045.*  x64  Windows 10 22H2 (19045.x)

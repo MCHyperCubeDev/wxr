@@ -8,7 +8,7 @@ To run WXR you need:
 - Windows 7 Service Pack 1 (64-bit)
 - Platform Update for Windows 7 (KB2670838)
 - VxKex (https://github.com/i486/VxKex), tested with 1.2.1.2229
-- A Windows 10 22H2 64-bit ISO. You can get one at https://www.microsoft.com/en-gb/software-download/windows10: the page downloads the Media Creation Tool, which can create the ISO. Build 19045.3803 is the tested one; setup accepts other 22H2 builds with a warning.
+- A Windows 10 22H2 64-bit ISO. You can get one at https://www.microsoft.com/en-gb/software-download/windows10: the page downloads the Media Creation Tool, which can create the ISO. Build 19045.3803 is the tested one; setup accepts any 22H2 build (the ISO reports it as build 19041 or 19045).
 
 Download the latest package from Releases and run `WxrInstaller.exe` (the GUI). It uses `wxrsetup.exe`, the command-line setup program, which is included too. Setup checks your computer first and tells you what is missing.
 
@@ -39,18 +39,15 @@ Installed apps appear in the Start menu under **WXR**. **WXR > Tools** has **Uni
 | Tested app | Functionality |
 |---|---|
 | Windows Calculator | Full functionality excluding Graphing mode. |
-| Media Player | Proper file handling, MP3 and FLAC decoding and playback. Video playback is not functional. |
+| Media Player | Proper file handling, decoding and playback of most audio file types, and CD drive support. Video playback is not functional. |
 | Windows Clock | Partial functionality. |
 | Microsoft Store | Renders correctly and can read and handle installed apps and packages. When signed in with WXR Sign-in it can install free apps; some fail for reasons not known yet. Showing the signed-in account and paid purchases do not work. |
 | WinUI 3 Gallery | Functional for a large number of controls. |
+| Notepad (Windows 11) | Fully functional excluding AI tools and logging in; can have rendering bugs. |
 | App Installer | Installs .msix / .appxbundle files. |
 | Minecraft for Windows (Bedrock) | Playable with keyboard and mouse. No audio, internet connections, logging in or controllers; it runs as a trial. It cannot be installed from the Store. Add it with `wxrpkg add` from an existing installation (the XboxGames folder of a Windows 10 PC), with the GDK component installed. |
 
 ![Showcase](docs/images/showcaseimage1.png)
-
-Windows Clock on Windows 7, with its own title bar beside the native window buttons (screenshot and title-bar work by [MCHyperCubeDev](https://github.com/MCHyperCubeDev)):
-
-![Windows Clock on Windows 7](docs/images/windows-clock-win7.jpg)
 
 ## Commands
 

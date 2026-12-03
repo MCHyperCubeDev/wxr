@@ -530,8 +530,18 @@ static void xml_tag(const WCHAR *from, const WCHAR *to, const WCHAR *tag, WCHAR 
     b = wcsstr(a, close); if (!b || b > to) return;
     n = (int)(b - a); if (n >= cap) n = cap - 1; wcsncpy(out, a, n); out[n] = 0;
 }
+/* isos.txt lists "<build>.<revision> <arch>"; a revision of * matches any revision of that build */
+static int iso_known(WCHAR **isos, int nisos, const WCHAR *id, const WCHAR *arch) {
+    int i; for (i = 0; i < nisos; i++) {
+        WCHAR a[64], r[32]; size_t n;
+        if (swscanf(isos[i], L"%63ls %31ls", a, r) != 2 || wcscmp(r, arch)) continue;
+        n = wcslen(a);
+        if (n >= 2 && !wcscmp(a + n - 2, L".*") ? !wcsncmp(a, id, n - 1) : !wcscmp(a, id)) return 1;
+    }
+    return 0;
+}
 static int cmd_inspect(const WCHAR *path) {
-    WCHAR p[MAX_PATH], why[256], **isos = NULL; const WCHAR *ext; Src s; BYTE hdr[208]; WCHAR *xml = NULL; int nisos = 0, rc = 1, i, pro = 0, best = 0;
+    WCHAR p[MAX_PATH], why[256], **isos = NULL; const WCHAR *ext; Src s; BYTE hdr[208]; WCHAR *xml = NULL; int nisos = 0, rc = 1, pro = 0, best = 0;
     ULONGLONG xoff, xlen; WCHAR verdict_build[64] = L"";
     memset(&s, 0, sizeof s); s.h = INVALID_HANDLE_VALUE;
     if (!path) { err(L"inspect needs a file (.iso, .esd or .wim)"); return 2; }
@@ -563,17 +573,16 @@ static int cmd_inspect(const WCHAR *path) {
             xml_tag(cur, next, L"EDITIONID", ed, 64); xml_tag(cur, next, L"NAME", nm, 128); xml_tag(cur, next, L"BUILD", b, 16);
             xml_tag(cur, next, L"SPBUILD", sp, 16); xml_tag(cur, next, L"ARCH", ar, 8);
             _snwprintf(id, 48, L"%ls.%ls", b, sp);
-            for (i = 0; i < nisos; i++) { WCHAR a[64], r[32]; if (swscanf(isos[i], L"%63ls %31ls", a, r) == 2 && !wcscmp(a, id) && !wcscmp(r, arch_name(ar))) known = 1; }
+            known = iso_known(isos, nisos, id, arch_name(ar));
             info(L"  %d  %-22ls %ls, build %ls, %ls", idx, ed, nm, id, arch_name(ar));
-            if (!_wcsicmp(ed, L"Professional")) { pro = 1; lstrcpynW(verdict_build, id, 64); best = known ? 2 : (!wcscmp(b, L"19041") && !wcscmp(arch_name(ar), L"x64") ? 1 : 0); }
-            else if (!verdict_build[0]) { lstrcpynW(verdict_build, id, 64); best = known ? 2 : (!wcscmp(b, L"19041") && !wcscmp(arch_name(ar), L"x64") ? 1 : 0); }
+            if (!_wcsicmp(ed, L"Professional")) { pro = 1; lstrcpynW(verdict_build, id, 64); best = known; }
+            else if (!verdict_build[0]) { lstrcpynW(verdict_build, id, 64); best = known; }
             n++; cur = next;
         }
         if (!n) { chk(0, L"the image lists no Windows editions"); goto out; }
         data(L"build", verdict_build); data(L"edition", pro ? L"Professional" : L"first");
-        if (best == 2) chk(1, L"Windows 10 build %ls x64: supported", verdict_build);
-        else if (best == 1) { data(L"anybuild", L"1"); chk(-1, L"Windows 10 build %ls x64 is newer or older than the tested build; setup can try it", verdict_build); }
-        else chk(0, L"build %ls is not a 64-bit Windows 10 version 2004-22H2 image (build 19041.x)", verdict_build);
+        if (best) chk(1, L"Windows 10 build %ls x64: supported", verdict_build);
+        else chk(0, L"build %ls is not a 64-bit Windows 10 22H2 image (build 19041.x or 19045.x)", verdict_build);
         if (!pro && best) chk(-1, L"no Professional edition in the image; setup uses the first one");
         rc = best ? 0 : 1;
     }
@@ -910,7 +919,7 @@ static int cmd_extract(const WCHAR *src, const WCHAR *edition, int keep_temp, in
                   *ar = arch_name(W.get_image_property(wim, image, L"WINDOWS/ARCH")), *ed = W.get_image_property(wim, image, L"WINDOWS/EDITIONID");
       int known = 0;
       _snwprintf(buildid, 64, L"%ls.%ls", b ? b : L"?", sp ? sp : L"?");
-      for (i = 0; i < nisos; i++) { WCHAR a[64], r[32]; if (swscanf(isos[i], L"%63ls %31ls", a, r) == 2 && !wcscmp(a, buildid) && !wcscmp(r, ar)) known = 1; }
+      known = iso_known(isos, nisos, buildid, ar);
       info(L"Using edition %d (%ls), build %ls, %ls", image, ed ? ed : L"?", buildid, ar);
       if (!known) {
           if (!any_build) { err(L"build %ls %ls is not one WXR supports (see data\\isos.txt); --any-build extracts it anyway", buildid, ar); goto out; }
