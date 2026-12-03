@@ -126,12 +126,14 @@ static void dump_chain(HANDLE proc, HANDLE th, DWORD tid, ULONG_PTR rsp, ULONG_P
 
 /* one-shot breakpoints: WXR_BP="SharedLibrary.dll:8FEF50,mrt100_app.dll:1234" - logs registers + return address at the first hit */
 static struct { char mod[64]; ULONG_PTR rva, addr; unsigned char orig; int armed, hascond, trace, nhit, tracert, isret; unsigned long long sr8, sr9, srdx; unsigned long long cond; } g_bp[160]; static int g_nbp; static int g_rearm = -1; static DWORD g_rearm_tid;
+/* WXR_BP="name#N:rva": the Nth module of that name (propsys.dll#2: the image's, loaded after Win7's) */
+static int g_bp_skip[160];
 static void bp_parse(void) {
     char *e = getenv("WXR_BP"), *p, buf[1024]; if (!e) return; lstrcpynA(buf, e, sizeof buf);
-    for (p = strtok(buf, ","); p && g_nbp < 80; p = strtok(NULL, ",")) { char *c = strchr(p, ':'); if (!c) continue; *c = 0; lstrcpynA(g_bp[g_nbp].mod, p, 64); g_bp[g_nbp].rva = (ULONG_PTR)strtoull(c + 1, NULL, 16); { char *q = strchr(c + 1, '*'); if (q) g_bp[g_nbp].trace = 1; q = strchr(c + 1, '^'); if (q) { g_bp[g_nbp].trace = 1; g_bp[g_nbp].tracert = 1; } } { char *q = strchr(c + 1, '='); if (q) { g_bp[g_nbp].hascond = 1; g_bp[g_nbp].cond = strtoull(q + 1, NULL, 16); } } g_nbp++; }
+    for (p = strtok(buf, ","); p && g_nbp < 80; p = strtok(NULL, ",")) { char *c = strchr(p, ':'); if (!c) continue; *c = 0; lstrcpynA(g_bp[g_nbp].mod, p, 64); { char *h = strchr(g_bp[g_nbp].mod, '#'); if (h) { *h = 0; g_bp_skip[g_nbp] = atoi(h + 1) - 1; } } g_bp[g_nbp].rva = (ULONG_PTR)strtoull(c + 1, NULL, 16); { char *q = strchr(c + 1, '*'); if (q) g_bp[g_nbp].trace = 1; q = strchr(c + 1, '^'); if (q) { g_bp[g_nbp].trace = 1; g_bp[g_nbp].tracert = 1; } } { char *q = strchr(c + 1, '='); if (q) { g_bp[g_nbp].hascond = 1; g_bp[g_nbp].cond = strtoull(q + 1, NULL, 16); } } g_nbp++; }
 }
 static void bp_arm(HANDLE proc, ULONG_PTR base, const char *name) {
-    int i; for (i = 0; i < g_nbp; i++) if (!g_bp[i].armed && !_stricmp(g_bp[i].mod, name)) { SIZE_T r; unsigned char c = 0xCC; g_bp[i].addr = base + g_bp[i].rva;
+    int i; for (i = 0; i < g_nbp; i++) if (!g_bp[i].armed && !_stricmp(g_bp[i].mod, name)) { SIZE_T r; if (g_bp_skip[i] > 0) { g_bp_skip[i]--; continue; } unsigned char c = 0xCC; g_bp[i].addr = base + g_bp[i].rva;
         ReadProcessMemory(proc, (void *)g_bp[i].addr, &g_bp[i].orig, 1, &r); WriteProcessMemory(proc, (void *)g_bp[i].addr, &c, 1, &r); FlushInstructionCache(proc, NULL, 0); g_bp[i].armed = 1; out("  [bp]   armed %s+%lX\n", name, (unsigned long)g_bp[i].rva); }
 }
 static const char *read_hstr(HANDLE proc, unsigned long long hs, wchar_t *buf, int cap) {

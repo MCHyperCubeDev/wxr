@@ -3,6 +3,7 @@
 # -Scroll: also wheels down over the page and saves <png minus .png>_scrolled.png 8 s later.
 # Environment variables set by the caller (WXR_*) reach the app.
 # -Click "x,y": left-clicks at that point (window pixels, i.e. snapshot pixels / 0.7) after the first snapshot and saves <png>_clicked.png -After s later.
+#   "x,y;x,y;...": clicks in turn, -After s apart; snapshots <png>_clicked.png, <png>_clicked2.png, ...
 param([string]$App = 'calc', [string]$Proc = 'CalculatorApp', [string]$Out, [int]$Wait = 30, [switch]$Scroll, [string]$Click = '', [int]$After = 10)
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
@@ -36,18 +37,20 @@ function shot($hw, $name) {
   $bmp = New-Object System.Drawing.Bitmap $w, $h; $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen($r.L, $r.T, 0, 0, (New-Object System.Drawing.Size $w, $h))
   $s = New-Object System.Drawing.Bitmap $bmp, ([int]($w * 0.7)), ([int]($h * 0.7)); $s.Save($name, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose(); $s.Dispose(); "saved $name" }
-$extra = if ($Scroll) { 22 } elseif ($Click) { $After + 12 } else { 8 }
+$extra = if ($Scroll) { 22 } elseif ($Click) { ($After + 3) * ($Click -split ';' | Where-Object { $_ }).Count + 12 } else { 8 }
 $job = Start-Process powershell -ArgumentList '-NoProfile','-File',(Join-Path $PSScriptRoot 'wxr_run.ps1'),'-App',$App,'-Seconds',($Wait + $extra) -WindowStyle Hidden -PassThru
 Start-Sleep $Wait
 $hw = [WShot]::Find($Proc)
 if ($hw -eq [IntPtr]::Zero) { "no $Proc window" } else {
   [WShot]::ShowWindow($hw, 9) | Out-Null; [WShot]::Top($hw, $true); [WShot]::SetForegroundWindow($hw) | Out-Null; Start-Sleep 2
   shot $hw $Out
-  if ($Click) { $c = $Click -split ','; $r = New-Object WShot+RECT; [WShot]::GetWindowRect($hw, [ref]$r) | Out-Null
+  $k = 0
+  foreach ($pt in ($Click -split ';' | Where-Object { $_ })) { $c = $pt -split ','; $r = New-Object WShot+RECT; [WShot]::GetWindowRect($hw, [ref]$r) | Out-Null
     [WShot]::SetCursorPos($r.L + [int]$c[0], $r.T + [int]$c[1]) | Out-Null; Start-Sleep -Milliseconds 400
     [WShot]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [WShot]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-    "clicked $Click at " + (Get-Date -Format HH:mm:ss.fff); Start-Sleep $After
-    if ([WShot]::Find($Proc) -eq [IntPtr]::Zero) { "$Proc window is gone after the click" } else { shot $hw ($Out -replace '\.png$', '_clicked.png') } }
+    "clicked $pt at " + (Get-Date -Format HH:mm:ss.fff); Start-Sleep $After
+    $name = if ($k) { "_clicked$($k + 1).png" } else { '_clicked.png' }; $k++
+    if ([WShot]::Find($Proc) -eq [IntPtr]::Zero) { "$Proc window is gone after the click"; break } else { shot $hw ($Out -replace '\.png$', $name) } }
   if (-not $Scroll) { [WShot]::Top($hw, $false) }
   if ($Scroll) {
     $r = New-Object WShot+RECT; [WShot]::GetWindowRect($hw, [ref]$r) | Out-Null
