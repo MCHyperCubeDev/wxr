@@ -116,7 +116,9 @@ static void strip_year(const WCHAR *in, WCHAR *out, int cap)
   if (s != out) { for (i = 0; s[i]; i++) out[i] = s[i]; out[i] = 0; }
 }
 typedef struct { CALINFO_ENUMPROCEXEX proc; LPARAM lp; } RelCtx;
-static __declspec(thread) RelCtx *t_rel;
+WXR_THREAD_VAR(RelCtx *, t_rel)
+#define t_rel (*t_rel_ptr())
+
 static BOOL CALLBACK rel_enum_proc(LPWSTR s, CALID cal, LPWSTR reserved, LPARAM lp)
 { WCHAR o[256]; (void)lp; strip_year(s, o, 256); return t_rel ? t_rel->proc(o, cal, reserved, t_rel->lp) : FALSE; }
 __declspec(dllexport) int WINAPI GetCalendarInfoEx(LPCWSTR loc, CALID cal, LPCWSTR res, CALTYPE type, LPWSTR buf, int cch, LPDWORD val) {

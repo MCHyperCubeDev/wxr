@@ -31,7 +31,11 @@ __declspec(dllexport) HRESULT WINAPI WindowsConcatString(void *s1, void *s2, voi
 /* EnumSystemGeoID(GEOCLASS_ALL = 0, ...) is Win10 1709+; Win7 knows GEOCLASS_REGION (14) and GEOCLASS_NATION (16) only.
    Windows.Globalization's GeographicRegion enumerates class 0 (GlobalizationPreferences.HomeGeographicRegion threw E_INVALIDARG). */
 /* Win7 also requires ParentGeoId = 0: "World" (39070) means everything; other parents are filtered through GetGeoInfoW(GEO_PARENT) ancestry */
-static __declspec(thread) GEOID t_geo_parent; static __declspec(thread) GEO_ENUMPROC t_geo_proc; static __declspec(thread) BOOL t_geo_stop;
+WXR_THREAD_VAR(GEOID, t_geo_parent) WXR_THREAD_VAR(GEO_ENUMPROC, t_geo_proc) WXR_THREAD_VAR(BOOL, t_geo_stop)
+#define t_geo_parent (*t_geo_parent_ptr())
+#define t_geo_proc (*t_geo_proc_ptr())
+#define t_geo_stop (*t_geo_stop_ptr())
+
 static BOOL geo_is_descendant(GEOID g, GEOID anc) {
   WCHAR b[32]; int k; for (k = 0; k < 8; k++) { if (!GetGeoInfoW(g, GEO_PARENT, b, 32, 0)) return FALSE; g = (GEOID)_wtoi(b); if (g == anc) return TRUE; if (!g || g == 39070) return FALSE; } return FALSE; }
 static BOOL CALLBACK geo_filter(GEOID g) { if (t_geo_stop) return FALSE; if (geo_is_descendant(g, t_geo_parent) && !t_geo_proc(g)) { t_geo_stop = TRUE; return FALSE; } return TRUE; }

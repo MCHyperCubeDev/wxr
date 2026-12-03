@@ -13,7 +13,11 @@ static int cm_poll(void);
    and CoMsgWait (without MWMO_INPUTAVAILABLE) wakes only on those bits: a read-only peek that consumed them made the pump sleep with
    the message still queued until some other input arrived (lost wake-ups: startup stalls, a skeleton page whose "data ready" work
    item never ran). Every GetQueueStatus done on the caller's behalf records the new bits here; the wait consumes them. */
-static __declspec(thread) HANDLE t_cmiocp; static __declspec(thread) HWND t_cmhwnd; static __declspec(thread) void *t_cmpend;   /* CoreMessaging user integration, see cm_poll */
+WXR_THREAD_VAR(HANDLE, t_cmiocp) WXR_THREAD_VAR(HWND, t_cmhwnd) WXR_THREAD_VAR(void *, t_cmpend)
+#define t_cmiocp (*t_cmiocp_ptr())
+#define t_cmhwnd (*t_cmhwnd_ptr())
+#define t_cmpend (*t_cmpend_ptr())
+   /* CoreMessaging user integration, see cm_poll */
 /* A call for the view thread, made from its dispatcher wait (where Win10 delivers the activation call of an ASTA). An APC is not
    a substitute: it runs inside ANY alertable wait, and .NET's waits are all alertable - Activate then re-entered the Store in the
    middle of its App constructor (a blocking managed wait) and deadlocked in twinapi.appcore (startup stall). */

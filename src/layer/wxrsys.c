@@ -61,6 +61,17 @@ __asm__(".text\n.globl WxrUnimpl\nWxrUnimpl:\n"
   "push %rcx\n push %rdx\n push %r8\n push %r9\n sub $40,%rsp\n"
   "mov %r11,%rcx\n call WxrUnimplC\n add $40,%rsp\n pop %r9\n pop %r8\n pop %rdx\n pop %rcx\n ret\n");
 
+/* Per-thread variables. MinGW's gcc ignores __declspec(thread) (the -w build hides the warning): such variables were ONE copy for the
+   whole process - two UI threads shared CoreMessaging's port and took each other's wake-ups (WinUI 3 content that only appeared after
+   the mouse touched it). gcc's __thread would need libgcc_s (emulated TLS). WXR_THREAD_VAR(type, name) gives name##_ptr(): this
+   thread's zero-initialised copy, kept in a TlsAlloc slot (wxrinput.inc does the same by hand). */
+static void *wxr_tls_block(volatile LONG *idx, SIZE_T size) {
+  void *p;
+  if ((DWORD)*idx == TLS_OUT_OF_INDEXES) { DWORD n = TlsAlloc(); if ((DWORD)InterlockedCompareExchange(idx, (LONG)n, (LONG)TLS_OUT_OF_INDEXES) != TLS_OUT_OF_INDEXES) TlsFree(n); }
+  if ((DWORD)*idx == TLS_OUT_OF_INDEXES) return NULL;
+  if (!(p = TlsGetValue((DWORD)*idx))) { p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size); TlsSetValue((DWORD)*idx, p); }
+  return p; }
+#define WXR_THREAD_VAR(type, name) static volatile LONG name##_tlsi = (LONG)TLS_OUT_OF_INDEXES;   static type *name##_ptr(void) { static type dead; type *p = (type *)wxr_tls_block(&name##_tlsi, sizeof(type)); return p ? p : &dead; }
 static void obj_type_name(HANDLE h, char *out, size_t n);
 #include "wxrntdll.inc"
 #include "wxrdevquery.inc"
