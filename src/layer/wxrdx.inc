@@ -389,7 +389,7 @@ static int dx_caller_is_w10_d2d(void *ra) { HMODULE m = NULL; WCHAR p[MAX_PATH],
 /* Win7 d3d11 (6.2.9200) CDevice::WarpEscape(void *) is slot 3 of one of its private device interfaces. Win10's D2D, on a WARP device (XAML
    rasterises TextBlock alpha masks on one), sends escape 0x23, which Win7's WARP does not have: it called through its escape table out of
    bounds. That slot is patched once it is seen: escape 0x23 is answered S_OK without doing anything, everything else goes to Win7. Identified by the
-   exact address (d3d11+0x6F0D8) and its prologue. */
+   exact address (d3d11+0x6EE54, or +0x6F0D8 in another build of the same 6.2.9200 d3d11) and its prologue. */
 typedef HRESULT (WINAPI *PWESC_)(void *, void *);
 static PWESC_ g_warp_esc_real;
 static HRESULT WINAPI warp_esc_hook(void *self, void *data) {
@@ -414,7 +414,7 @@ static void dx_guard_warp_escape(void *obj) {
   BYTE *fn; if (!m || vt[3] == (void *)warp_esc_hook) return;
   fn = (BYTE *)vt[3];   /* an adjustor thunk (sub/add rcx, imm8|imm32; jmp rel32) in front of CDevice::WarpEscape */
   if (fn[0] == 0x48 && (fn[1] == 0x83 || fn[1] == 0x81) && (fn[2] == 0xE9 || fn[2] == 0xC1)) { int il = fn[1] == 0x83 ? 1 : 4; BYTE *j = fn + 3 + il; if (j[0] == 0xE9) fn = j + 5 + *(INT32 *)(j + 1); }
-  if (fn != (BYTE *)m + 0x6F0D8) return;
+  if (fn != (BYTE *)m + 0x6EE54 && fn != (BYTE *)m + 0x6F0D8) return;
   if (memcmp(fn, sig, sizeof sig)) { slog("[dx] WARP escape guard: prologue differs, not installed"); return; }
   n = GetSystemDirectoryW(s, MAX_PATH); if (!n || _wcsnicmp(p, s, n)) { slog("[dx] WARP escape guard: d3d11 is %ls, not installed", p); return; }   /* Win7's own d3d11 only */
   if (g_warp_esc_real && g_warp_esc_real != (PWESC_)vt[3]) return;

@@ -105,23 +105,6 @@ static void pkg_scan_store(void) {
   FindClose(h);
 }
 static int ver_ge(const USHORT *a, const USHORT *b) { int i; for (i = 3; i >= 0; i--) { if (a[i] != b[i]) return a[i] > b[i]; } return 1; }
-/* Packaged Win32 entry points are usually in a subdirectory (e.g. App\App.exe), while AppxManifest.xml is at the package
-   root.  The original lookup only checked beside the exe, so those processes stayed unpackaged and XAML fail-fasted from
-   FrameworkApplicationFactory::Start. */
-static int pkg_find_manifest(const WCHAR *exeDir, WCHAR *manifest) {
-  WCHAR dir[MAX_PATH], *slash;
-  if (GetEnvironmentVariableW(L"WXR_PACKAGE_MANIFEST", manifest, MAX_PATH)) return 1;
-  wcsncpy(dir, exeDir, MAX_PATH - 1); dir[MAX_PATH - 1] = 0;
-  for (;;) {
-    _snwprintf(manifest, MAX_PATH, L"%ls\\AppxManifest.xml", dir);
-    if (GetFileAttributesW(manifest) != INVALID_FILE_ATTRIBUTES) return 1;
-    slash = wcsrchr(dir, L'\\');
-    if (!slash || slash == dir || (slash == dir + 2 && dir[1] == L':')) break;
-    *slash = 0;
-  }
-  manifest[0] = 0;
-  return 0;
-}
 static void pkg_load(void) {
   WCHAR mp[MAX_PATH], exe[MAX_PATH], *sl, dir[MAX_PATH]; char *buf, a[400], *ap, *dep; int i;
   if (g_pkg_tried) return; if (InterlockedExchange(&g_pkg_busy, 1)) { while (!g_pkg_tried) Sleep(1); return; }

@@ -372,11 +372,11 @@ static BOOL wxr_titlebar_host_visible(void) {
 static void view_size(float *w, float *h) { RECT rc; if (g_hosted_wnd && GetClientRect(g_hosted_wnd, &rc) && rc.right > 0 && rc.bottom > 0) { *w = (float)rc.right; *h = (float)rc.bottom; } else { *w = 1280; *h = 800; } }
 static HRESULT WINAPI nv_rect(void *t, float *v) {
   (void)t; if (!v) return E_POINTER; v[0] = v[1] = 0; view_size(&v[2], &v[3]);
-  slog("[dpi-size] NavigationClient.VisibleBounds -> %gx%g", v[2], v[3]);
+  SLOG_FIRST(4, "[dpi-size] NavigationClient.VisibleBounds -> %gx%g", v[2], v[3]);
   return S_OK; }
 static HRESULT WINAPI nv_viewbounds(void *t, int *v) {
   float w, h; (void)t; if (!v) return E_POINTER; memset(v, 0, 36); view_size(&w, &h); v[0] = (int)w; v[1] = (int)h;
-  slog("[dpi-size] NavigationClient.ViewBounds -> %dx%d", v[0], v[1]);
+  SLOG_FIRST(4, "[dpi-size] NavigationClient.ViewBounds -> %dx%d", v[0], v[1]);
   return S_OK; }
 static HRESULT WINAPI nv_activate(void *t, void *window) {
   (void)t; slog("[shell] NavigationClient::OnActivateWindow(%p)", window);
@@ -488,11 +488,11 @@ static float wa_scale(HWND h) { HDC dc = GetDC(NULL); int dpi = 96; (void)h; if 
 static volatile float g_sh_min_w, g_sh_min_h;   /* app's SetPreferredMinSize, DIPs (enforced by sh_frame_subclass) */
 static int wa_client_dips(WinAdapter *a, float *x, float *y, float *w, float *h) { RECT rc; POINT o = {0, 0}; float s = wa_scale(a->hwnd); if (!a->hwnd || !GetClientRect(a->hwnd, &rc)) return 0;
   ClientToScreen(a->hwnd, &o); *x = o.x / s; *y = o.y / s; *w = (rc.right - rc.left) / s; *h = (rc.bottom - rc.top) / s;
-  slog("[dpi-size] WindowClient client=(%ld,%ld,%ld,%ld) screen=(%ld,%ld) scale=%g -> screen-dip=(%g,%g) size-dip=%gx%g",
+  SLOG_FIRST(4, "[dpi-size] WindowClient client=(%ld,%ld,%ld,%ld) screen=(%ld,%ld) scale=%g -> screen-dip=(%g,%g) size-dip=%gx%g",
        rc.left, rc.top, rc.right, rc.bottom, o.x, o.y, s, *x, *y, *w, *h);
   return 1; }
 static HRESULT WINAPI wa_w_logical_size(void *i, VSize *v) { float x, y; if (!wa_client_dips(WA_FROM(i, vt_window), &x, &y, &v->w, &v->h)) return E_FAIL;
-  slog("[dpi-size] WindowClient.LogicalSize -> %gx%g", v->w, v->h);
+  SLOG_FIRST(4, "[dpi-size] WindowClient.LogicalSize -> %gx%g", v->w, v->h);
   return S_OK; }
 /* VisibleBounds in the same space XAML uses for the window content: origin 0,0. With the client area's screen position here, XAML
    constrained every in-window popup (flyouts, context menus) to a rectangle offset by the window's screen position, so they were placed
@@ -508,7 +508,7 @@ static HRESULT WINAPI wa_w_visible_bounds(void *i, float *r)
   r[0] = r[1] = 0.0f;
   r[2] = w;
   r[3] = h;
-  slog("[dpi-size] WindowClient.VisibleBounds -> (%g,%g,%g,%g)", r[0], r[1], r[2], r[3]);
+  SLOG_FIRST(4, "[dpi-size] WindowClient.VisibleBounds -> (%g,%g,%g,%g)", r[0], r[1], r[2], r[3]);
   return S_OK; }
 static HRESULT WINAPI wa_w_is_visible(void *i, unsigned char *v) { WinAdapter *a = WA_FROM(i, vt_window); *v = a->hwnd && IsWindowVisible(a->hwnd); return S_OK; }
 static HRESULT WINAPI wa_w_is_minimized(void *i, unsigned char *v) { WinAdapter *a = WA_FROM(i, vt_window); *v = a->hwnd && IsIconic(a->hwnd); return S_OK; }
@@ -540,7 +540,7 @@ static const void *wa_disp_vt[24]; static const void *wa_disp_obj = wa_disp_vt;
 static int wa_disp_orient(void) { int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN); return w >= h ? 1 : 2; }   /* Landscape / Portrait */
 static HRESULT WINAPI wa_d_orient(void *i, int *v) { (void)i; *v = wa_disp_orient(); return S_OK; }
 static HRESULT WINAPI wa_d_put(void *i, int v) { (void)i; (void)v; return S_OK; }
-static HRESULT WINAPI wa_d_scale(void *i, float *v) { (void)i; *v = wa_scale(NULL); slog("[dpi-size] DisplayClient.Scale -> %g", *v); return S_OK; }
+static HRESULT WINAPI wa_d_scale(void *i, float *v) { (void)i; *v = wa_scale(NULL); SLOG_FIRST(4, "[dpi-size] DisplayClient.Scale -> %g", *v); return S_OK; }
 #define WA_DREF(n) static HRESULT WINAPI wa_d_##n(void *i) { (void)i; return wa_refused_log("DisplayClientAdapter slot " #n); }
 WA_DREF(9) WA_DREF(14) WA_DREF(15) WA_DREF(16) WA_DREF(17) WA_DREF(18) WA_DREF(19) WA_DREF(20) WA_DREF(21) WA_DREF(22) WA_DREF(23)
 static HRESULT WINAPI wa_get_display(void *i, void **o) { (void)i; wa_vt_init(); *o = &wa_disp_obj; return S_OK; }

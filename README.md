@@ -48,11 +48,9 @@ Installed apps appear in the Start menu under **WXR**. **WXR > Tools** has **Uni
 
 ![Showcase](docs/images/showcaseimage1.png)
 
-Windows Clock running on Windows 7, with its application title bar, native window controls and wallpaper-tinted background:
+Windows Clock on Windows 7, with its own title bar beside the native window buttons (screenshot and title-bar work by [MCHyperCubeDev](https://github.com/MCHyperCubeDev)):
 
 ![Windows Clock on Windows 7](docs/images/windows-clock-win7.jpg)
-
-See the [implementation and validation summary](docs/WORK_SUMMARY_2026-12-04.md) for the related compatibility changes.
 
 ## Commands
 

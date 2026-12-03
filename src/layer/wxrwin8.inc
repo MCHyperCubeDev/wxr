@@ -113,7 +113,11 @@ __declspec(dllexport) HRESULT WINAPI WxrCreateUri(const WCHAR *uri, DWORD flags,
   typedef HRESULT (WINAPI *F)(const WCHAR *, DWORD, DWORD_PTR, void **); static F f;
   HRESULT hr; static volatile LONG nlog;
   if (!f) f = (F)GetProcAddress(LoadLibraryA("urlmon.dll"), "CreateUri"); if (!f) return E_NOTIMPL;
+  if (out) *out = NULL;
   hr = f(uri, flags, res, out);
+  /* XAML imports CreateUri itself (CWinUriImpl::Create) and stores the result unchecked: an S_OK with no IUri (seen for ms-appx URIs on
+     Win7) was dereferenced while WinUI theme resources loaded. That success becomes a failure the caller handles. */
+  if (SUCCEEDED(hr) && (!out || !*out)) { static volatile LONG nn; if (InterlockedIncrement(&nn) <= 5) slog("[uri] CreateUri('%ls') -> S_OK without an IUri: E_FAIL", uri ? uri : L""); hr = E_FAIL; }
   if (FAILED(hr) && InterlockedIncrement(&nlog) <= 20) { char e[400]; int k = 0; const WCHAR *s = uri ? uri : L"(null)";   /* non-ASCII and control characters escaped */
     for (; *s && k < 380; s++) { if (*s >= 0x20 && *s < 0x7F) e[k++] = (char)*s; else k += wsprintfA(e + k, "\\u%04X", (unsigned)*s); } e[k] = 0;
     slog("[uri] CreateUri('%s' len %d, 0x%lX) -> 0x%08lX", e, uri ? lstrlenW(uri) : 0, (unsigned long)flags, (unsigned long)hr); }

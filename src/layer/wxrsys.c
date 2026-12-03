@@ -52,6 +52,8 @@ static void slog(const char *fmt, ...) {
 }
 __declspec(dllexport) void WINAPI WxrLog(const char *s) { if (s) slog("%s", s); }   /* wxrstub's rt_log writes here too */
 #define STUB_LOG(n) slog("[stub] %s called", n)
+/* the first n times only: for calls that come many times a second (wxrsys.log is not bounded) */
+#define SLOG_FIRST(n, ...) do { static volatile LONG k_; if (InterlockedIncrement(&k_) <= (n)) slog(__VA_ARGS__); } while (0)
 
 /* Called by the loader's logging thunks for imports nobody implements (r11 = name). Returns 0. */
 __declspec(dllexport) ULONG_PTR WxrUnimplC(const char *name) {
