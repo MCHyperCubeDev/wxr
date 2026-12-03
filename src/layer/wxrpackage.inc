@@ -318,8 +318,8 @@ __declspec(dllexport) LONG WINAPI WxrGetStringValueForManifestField(UINT32 mode,
   PKG_MRMFIELD_ fn = pkg_mrmfield(); LONG r;
   PKGPROP_ *p = mode == 2 ? &g_appprops[field < 7 ? field : 0] : &g_resprops[field < 7 ? field : 0];
   ULONG_PTR cap = (ULONG_PTR)p3; PWSTR dst = (PWSTR)p4; SIZE_T *need = (SIZE_T *)p5; WCHAR value[520];
-  if (p4 && p3) *(USHORT *)p4 = 0;
-  if (p5) *(SIZE_T *)p5 = 0;
+  /* The parameter layout (p3 capacity in WCHARs, p4 buffer, p5 SIZE_T needed) is inferred, not documented: nothing is written unless
+     this answer comes from the manifest values read here; everything else goes to MrmCoreR untouched. */
   if (p->text[0]) {
     const WCHAR *src = p->text;
     if (field == 1 && !_wcsnicmp(src, L"ms-resource:", 12)) {

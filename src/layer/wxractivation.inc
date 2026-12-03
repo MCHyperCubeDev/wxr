@@ -110,8 +110,8 @@ __declspec(dllexport) HMODULE WINAPI LoadLibraryExW(LPCWSTR n, HANDLE file, DWOR
   m = f(n, file, fl);
   /* A dynamic lookup of an absent API contract gets the same wxrsys stand-in as a static/delayed import and as GetModuleHandleW.
      .NET Native/CsWinRT use this for api-ms-win-core-com-l1-1-0.dll before resolving CoIncrementMTAUsage. */
-  if (!m && n && !file && !(fl & 0x6A) && !wcschr(n, L'\\') && !wcschr(n, L'/') &&
-      (!_wcsnicmp(n, L"api-ms-", 7) || !_wcsnicmp(n, L"ext-ms-", 7))) {
+  /* Only that contract: for any other one a failed load is the right answer (callers probe api sets this way). */
+  if (!m && n && !file && !(fl & 0x6A) && !_wcsicmp(n, L"api-ms-win-core-com-l1-1-0.dll")) {
     static volatile LONG nl; if (InterlockedIncrement(&nl) <= 20) slog("[ldr] LoadLibraryExW(%ls) failed; using wxrsys contract stand-in", n);
     SetLastError(ERROR_SUCCESS); return g_self; }
   /* data-file loads of an image DLL's own name (XAML reads its error strings from LoadLibraryExW("windows.ui.xaml.dll", AS_DATAFILE)):

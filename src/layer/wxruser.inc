@@ -219,7 +219,6 @@ __declspec(dllexport) HRESULT WINAPI GetCurrentWindow(HWND *out) {
   if (!out) return E_POINTER;
   h = g_corewnd && IsWindow(g_corewnd) ? g_corewnd : NULL;
   if (!h && g_lastwnd_created && IsWindow(g_lastwnd_created)) h = g_lastwnd_created;
-  if (!h) h = GetForegroundWindow();
   *out = h;
   slog("[win] GetCurrentWindow -> %p", (void *)h);
   return S_OK;
