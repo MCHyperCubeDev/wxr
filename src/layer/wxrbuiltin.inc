@@ -47,6 +47,7 @@ static HRESULT kf_fallback(int k, void **out) {
   if (FAILED(hr) && out) { HRESULT h2 = kf_fallback(n, out); if (SUCCEEDED(h2)) return h2; } return hr; }
 KF_GET(0) KF_GET(1) KF_GET(2) KF_GET(3)
 static HRESULT STDMETHODCALLTYPE kf_getrem(void *t, void **out) { HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, void **))g_kf_rem)(t, out);
+  slog("[storage] KnownFolders.RemovableDevices (Win10) -> 0x%08lX", (unsigned long)hr);
   if (FAILED(hr) && out) { HRESULT h2 = kf_fallback(5, out); if (SUCCEEDED(h2)) return h2; } return hr; }
 static void knownfolders_patch(void *factory) {
   static const GUID ikfs = {0x5A2A7520, 0x4802, 0x452D, {0x9A, 0xD9, 0x43, 0x51, 0xAD, 0xA7, 0xEC, 0x35}}; static LONG done; void *s = NULL;

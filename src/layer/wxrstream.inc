@@ -185,6 +185,11 @@ __declspec(dllexport) HRESULT WINAPI SHManagedCreateStreamOnFile(LPCWSTR path, D
   /* read-only opens share everything: Win10 asks "deny write" and relies on oplocks (which Win7 has no provider for here) to step aside;
      with a plain deny-write open, reading tags of the track being played failed with a sharing violation (0x80070020) */
   if ((mode & 3) == STGM_READ && !create) mode = (mode & ~0x70u) | STGM_SHARE_DENY_NONE;
+  /* STGM_TRANSACTED (property handlers writing tags: windows.storage opens with 0x10012): Win10 shcore's file stream supports it (writes
+     to a copy, swapped in on Commit); Win7's SHCreateStreamOnFileEx accepts the flag and then refuses Commit (STG_E_ACCESSDENIED) - Media
+     Player's FLAC rip failed at 100 % when it tagged the file. Writes go straight to the file instead (the FLAC handler rewrites in place). */
+  else if ((mode & 3) != STGM_READ && (mode & STGM_TRANSACTED)) { mode &= ~(DWORD)STGM_TRANSACTED;
+    { static LONG n; if (InterlockedIncrement(&n) <= 5) slog("[stream] SHManagedCreateStreamOnFile(%ls): transacted write -> direct", path ? path : L"?"); } }
   hr = sf(path, mode, attrs, create, NULL, out);
   { static LONG n; if (InterlockedIncrement(&n) <= 20 || FAILED(hr)) slog("[stream] SHManagedCreateStreamOnFile(%ls, mode 0x%lx) -> 0x%08lX", path ? path : L"?", mode, (unsigned long)hr); }
   return hr; }

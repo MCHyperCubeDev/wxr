@@ -2,7 +2,7 @@
    1. Property handler: stock Win7 has no .flac property handler, and a third-party one (Icaros from K-Lite) crashed inside Media
       Player. Our class WxrMFPropertyHandler is only the seam Win7's registry can name: IInitializeWithStream / IInitializeWithFile
       create Win10's own "MF FLAC Media Property Handler" {C10E23A2} (msflacdecoder.dll from the image) and forward its IPropertyStore
-      read-only. (The Win10 registration also sets EnableShareDenyNone - see SHManagedCreateStreamOnFile in wxrstream.inc.)
+      (reads and writes: Media Player tags the FLAC files it rips). (The Win10 registration also sets EnableShareDenyNone - see SHManagedCreateStreamOnFile in wxrstream.inc.)
    2. Lookup: windows.storage asks propsys #444 PSLookupPropertyHandlerCLSIDAndPath (reads Win7's registry). It and
       PSLookupPropertyHandlerCLSID are wrapped (loader forced list), so the extensions in g_ph_ext resolve to our class whatever Win7's
       registry says.
@@ -65,9 +65,15 @@ static HRESULT STDMETHODCALLTYPE phs_get(void *t, const void *key, void *pv) { P
   else hr = PH_VT(o->ps, 5, HRESULT (STDMETHODCALLTYPE *)(void *, const void *, void *))(o->ps, key, pv);
   if (InterlockedIncrement(&n) <= 40) { guid_str((const GUID *)key, g); slog("[props] GetValue(%s %lu) -> 0x%08lX vt %u%s", g, *(const DWORD *)((const BYTE *)key + 16), (unsigned long)hr, *(const WORD *)pv, o->ps ? "" : " (not initialized)"); }
   return hr; }
-static HRESULT STDMETHODCALLTYPE phs_set(void *t, const void *key, const void *pv) { (void)t; (void)key; (void)pv; return STG_E_ACCESSDENIED; }
-static HRESULT STDMETHODCALLTYPE phs_commit(void *t) { (void)t; return STG_E_ACCESSDENIED; }
-static HRESULT STDMETHODCALLTYPE phc_writable(void *t, const void *key) { (void)t; (void)key; return S_FALSE; }
+/* writes go to Win10's handler as well (Media Player tags a FLAC it has just ripped: read-only made the rip fail at 100 %); the handler
+   itself decides what is writable and refuses writes when the stream was opened for reading */
+static HRESULT STDMETHODCALLTYPE phs_set(void *t, const void *key, const void *pv) { PHObj *o = PH_FROM(t, vt_ps); if (!o->ps) return E_UNEXPECTED;
+  return PH_VT(o->ps, 6, HRESULT (STDMETHODCALLTYPE *)(void *, const void *, const void *))(o->ps, key, pv); }
+static HRESULT STDMETHODCALLTYPE phs_commit(void *t) { PHObj *o = PH_FROM(t, vt_ps); HRESULT hr; if (!o->ps) return E_UNEXPECTED;
+  hr = PH_VT(o->ps, 7, HRESULT (STDMETHODCALLTYPE *)(void *))(o->ps); slog("[props] Commit -> 0x%08lX", (unsigned long)hr); return hr; }
+static HRESULT STDMETHODCALLTYPE phc_writable(void *t, const void *key) { PHObj *o = PH_FROM(t, vt_cap); IUnknown *c = NULL; HRESULT hr;
+  if (!o->ps || FAILED(o->ps->lpVtbl->QueryInterface(o->ps, &PH_IID_IPropertyStoreCapabilities, (void **)&c)) || !c) return S_FALSE;
+  hr = PH_VT(c, 3, HRESULT (STDMETHODCALLTYPE *)(void *, const void *))(c, key); c->lpVtbl->Release(c); return hr; }
 static const void *const g_ph_vt_ps[] = { phs_qi, phs_ar, phs_rl, phs_count, phs_getat, phs_get, phs_set, phs_commit };
 static const void *const g_ph_vt_iws[] = { phw_qi, phw_ar, phw_rl, phw_init };
 static const void *const g_ph_vt_iwf[] = { phf_qi, phf_ar, phf_rl, phf_init };

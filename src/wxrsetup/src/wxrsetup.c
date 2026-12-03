@@ -661,7 +661,7 @@ static int reg_value(const WCHAR *want_key, const WCHAR *name, const WCHAR *data
     info(L"  set '%ls' = %ls", name, data); return REG_DONE;
 }
 static int cmd_register(void) {
-    WCHAR st[64], p[MAX_PATH], font[MAX_PATH], rd[512]; Hive hv; int res[4], i, failed = 0, elevated = is_elevated();
+    WCHAR st[64], p[MAX_PATH], font[MAX_PATH], rd[512]; Hive hv; int res[5], i, failed = 0, elevated = is_elevated();
     if (!need_root()) return 1;
     ini_get(L"image", L"state", st, 64);
     if (wcscmp(st, L"extracted")) { err(L"extract the Windows 10 image first (wxrsetup extract <iso>)"); return 1; }
@@ -679,24 +679,30 @@ static int cmd_register(void) {
         warn(L"  needs administrator rights: run 'wxrsetup register' again from an elevated command prompt"); res[1] = REG_FAILED; }
     else res[1] = reg_from_hive(&hv, L"Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes\\{B372207C-0011-438F-9151-098B2E36B887}",
                                 L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes\\{B372207C-0011-438F-9151-098B2E36B887}");
+
+    /* KnownFolders.RemovableDevices is Win10's shell folder shell:::{A6482830} ("Removable Storage Devices": Win10's This PC folder with a
+       property bag that keeps removable and optical drives; Media Player finds audio CDs there). Win7 does not define it. Per user. */
+    info(L"3. 'Removable Storage Devices' folder (Win10 KnownFolders.RemovableDevices: removable and optical drives; per user)");
+    res[4] = reg_from_hive(&hv, L"Classes\\CLSID\\{a6482830-08eb-41e2-84c1-73920c2badb9}", L"HKCU\\Software\\Classes\\CLSID\\{a6482830-08eb-41e2-84c1-73920c2badb9}");
     hive_close(&hv);
 
-    info(L"3. Segoe MDL2 Assets icon font (per user)");
+    info(L"4. Segoe MDL2 Assets icon font (per user)");
     _snwprintf(font, MAX_PATH, L"%ls\\Windows\\Fonts\\segmdl2.ttf", g_root);
     if (!exists(font)) { warn(L"  %ls is missing; extract the image again", font); res[2] = REG_FAILED; }
     else res[2] = reg_value(L"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", L"Segoe MDL2 Assets (TrueType)", font);
 
-    info(L"4. VxKex for the WXR broker (apps inherit it from the broker)");
+    info(L"5. VxKex for the WXR broker (apps inherit it from the broker)");
     _snwprintf(p, MAX_PATH, L"%ls\\Layer\\wxrsvc.exe", g_root);
     if (!exists(p)) { warn(L"  %ls is missing; install the layer first (wxrsetup install-layer)", p); res[3] = REG_FAILED; }
     else if (g_redirect) { info(L"  skipped (WXR_REG_REDIRECT test mode)"); res[3] = REG_ALREADY; }
+    else if (!elevated && footprint_has(L"VXKEX", p)) { info(L"  enabled by an earlier register (footprint)"); res[3] = REG_ALREADY; }   /* a per-user re-run needs no admin */
     else if (!elevated) { warn(L"  needs administrator rights: run 'wxrsetup register' again from an elevated command prompt"); res[3] = REG_FAILED; }
     else if (kexcfg(p, 1)) { if (!footprint_has(L"VXKEX", p)) footprint_add(L"layer", L"VXKEX", p); info(L"  VxKex enabled for %ls", p); res[3] = REG_DONE; }
     else res[3] = REG_FAILED;
 
     info(L"Summary:");
-    { static const WCHAR *names[] = { L"Media Foundation marker", L"FileItemAPIs folder type", L"Segoe MDL2 Assets font", L"VxKex for the broker" };
-      for (i = 0; i < 4; i++) { info(L"  %-26ls %ls", names[i], k_regres[res[i]]); if (res[i] == REG_FAILED) failed++; } }
+    { static const WCHAR *names[] = { L"Media Foundation marker", L"FileItemAPIs folder type", L"Segoe MDL2 Assets font", L"VxKex for the broker", L"Removable Storage Devices" };
+      for (i = 0; i < 5; i++) { info(L"  %-26ls %ls", names[i], k_regres[res[i]]); if (res[i] == REG_FAILED) failed++; } }
     ini_set(L"register", L"state", failed ? L"partial" : L"done");
     { WCHAR t[32]; now_str(t); ini_set(L"register", L"updated", t); }
     return failed ? 1 : 0;

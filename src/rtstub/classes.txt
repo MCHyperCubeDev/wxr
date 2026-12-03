@@ -7,6 +7,9 @@ Windows.ApplicationModel.Background.BackgroundTaskRegistration
 Windows.ApplicationModel.Background.SystemTrigger
 Windows.ApplicationModel.Background.TimeTrigger
 Windows.ApplicationModel.Background.ToastNotificationActionTrigger
+# extended execution (Media Player asks for it before ripping a CD): the real session needs the Win10 process lifetime manager; the KxCom
+# placeholder never completed RequestExtensionAsync and the rip hung. WXR apps are never suspended: RequestExtensionAsync = Allowed (0)
+Windows.ApplicationModel.ExtendedExecution.ExtendedExecutionSession
 # notifications (wpnapps -> Windows Push Notifications service)
 Windows.UI.Notifications.BadgeNotification
 Windows.UI.Notifications.BadgeUpdateManager

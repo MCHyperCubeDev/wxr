@@ -24,14 +24,33 @@ static const struct { GUID clsid; const WCHAR *dll; int prefer; } g_comcls[] = {
   { {0x0E41CFB8, 0x0506, 0x40F4, {0xA5, 0x16, 0x77, 0xCC, 0x23, 0x64, 0x2D, 0x91}}, L"msflacdecoder.dll" },   /* FLAC byte stream handler (mf_register_local) */
   { {0x6B0B3E6B, 0xA2C5, 0x4514, {0x80, 0x55, 0xAF, 0xE8, 0xA9, 0x52, 0x42, 0xD9}}, L"msflacdecoder.dll" },   /* FLAC decoder MFT (mf_register_local) */
   { {0xA82E50BA, 0x8E92, 0x41EB, {0x9D, 0xF2, 0x43, 0x3F, 0x50, 0xEC, 0x29, 0x93}}, L"mfsrcsnk.dll", 1 },   /* MP3 byte stream handler (mf_register_local; Win7's is in its mf.dll) */
-  { {0xBBEEA841, 0x0A63, 0x4F52, {0xA7, 0xAB, 0xA9, 0xB3, 0xA8, 0x4E, 0xD3, 0x8A}}, L"mp3dmod.dll", 1 },    /* MP3 decoder MFT (mf_register_local; Win7 has its own mp3dmod) */
+  { {0xBBEEA841, 0x0A63, 0x4F52, {0xA7, 0xAB, 0xA9, 0xB3, 0xA8, 0x4E, 0xD3, 0x8A}}, L"mp3dmod.dll", 1 },
+  /* LPCM byte stream handler (raw PCM: Media Player's audio CD playback hands Win10 mfplat its sector stream through a MediaBinder):
+     Win7 registers the class to its own mf.dll, which Win10 mfplat cannot drive - "Play all" clicked the drive once, then silence */
+  { {0x3FFB3B8C, 0xEB99, 0x472B, {0x89, 0x02, 0xE1, 0xC1, 0xB0, 0x5F, 0x07, 0xCF}}, L"mfnetcore.dll", 1 },
+  /* CD ripping (Windows.Media.Transcoding -> Win10 mftranscode): the container sinks and audio encoders Win10 registers. Win7 has none
+     of the sinks; its AAC encoder is Win7 mfplat's. Encoders Win7 does not list are registered locally (mf_register_local). */
+  { {0xA22C4FC7, 0x6E91, 0x4E1D, {0x89, 0xE9, 0x53, 0xB2, 0x66, 0x7B, 0x72, 0xBA}}, L"mfmp4srcsnk.dll" },     /* MPEG-4 sink (AAC, ALAC) */
+  { {0x7D39C56F, 0x6075, 0x47C9, {0x9B, 0xAE, 0x8C, 0xF9, 0xE5, 0x31, 0xB5, 0xF5}}, L"MSFlacEncoder.dll" },   /* FLAC sink */
+  { {0xE54CDFAF, 0x2381, 0x4CAD, {0xAB, 0x99, 0xF3, 0x85, 0x17, 0x12, 0x7D, 0x5C}}, L"mfsrcsnk.dll" },        /* MP3 sink */
+  { {0x36F99745, 0x23C9, 0x4C9C, {0x8D, 0xD5, 0xCC, 0x31, 0xCE, 0x96, 0x43, 0x90}}, L"mfsrcsnk.dll" },        /* WAVE sink */
+  { {0x93AF0C51, 0x2275, 0x45D2, {0xA3, 0x5B, 0xF2, 0xBA, 0x21, 0xCA, 0xED, 0x00}}, L"mfAACEnc.dll", 1 },     /* AAC encoder */
+  { {0x128509E9, 0xC44E, 0x45DC, {0x95, 0xE9, 0xC2, 0x55, 0xB8, 0xF4, 0x66, 0xA6}}, L"MSFlacEncoder.dll" },   /* FLAC encoder */
+  { {0x9AB6A28C, 0x748E, 0x4B6A, {0xBF, 0xFF, 0xCC, 0x44, 0x3B, 0x8E, 0x8F, 0xB4}}, L"MSAlacEncoder.dll" },   /* ALAC encoder */
+  { {0x11103421, 0x354C, 0x4CCA, {0xA7, 0xA3, 0x1A, 0xFF, 0x9A, 0x5B, 0x67, 0x01}}, L"mfcore.dll", 1 },       /* MP3 encoder (ACM wrapper) */    /* MP3 decoder MFT (mf_register_local; Win7 has its own mp3dmod) */
   { {0xC120DE80, 0xFDE4, 0x49F5, {0xA7, 0x13, 0xE9, 0x02, 0xEF, 0x06, 0x2B, 0x8A}}, L"mfsrcsnk.dll", 1 },   /* "MF MP3 Property Handler" (tags; Win7 registers its own in mf.dll) */
   { {0xC10E23A2, 0xBFF0, 0x4113, {0xBC, 0xE8, 0xC9, 0x1B, 0xE7, 0x54, 0xE2, 0x81}}, L"msflacdecoder.dll" },   /* "MF FLAC Media Property Handler": Win10's FLAC tag reader (wxrprop.inc) */
   { {0x934D4698, 0x6A59, 0x48F8, {0x9F, 0x29, 0x9F, 0xB3, 0x06, 0x70, 0x32, 0x0E}}, L"StructuredQuery.dll", 1 },
+  /* CLSID_QueryParserManager: Windows.Devices.Enumeration parses device selectors (AQS) with it. Win7's parser has Win7's schema, where
+     System.Devices.InterfaceClassGuid & co. do not exist -> "Full text search is not supported" (E_INVALIDARG), no device query ran. */
+  { {0x5088B39A, 0x29B4, 0x4D9D, {0x82, 0x45, 0x4E, 0xE2, 0x89, 0x22, 0x2F, 0x66}}, L"StructuredQuery.dll", 1 },
   { {0xBE88F957, 0x42CC, 0x4DA7, {0x92, 0xCF, 0x9B, 0xC3, 0x5C, 0x5D, 0x5E, 0xE2}}, L"windows.storage.dll" },
   /* ms-appx: URI -> path resolver (windows.storage SHGetPathFromMsUri, iid {428BB582}): StorageFile.GetFileFromApplicationUriAsync. Not in
      Win7's registry -> CLASSNOTREG; the WinUI 3 Gallery's startup (FileLoader.LoadText of its control list) threw and never activated its window */
   { {0xA8CA4495, 0x65AB, 0x4333, {0x9F, 0xF9, 0x4F, 0xEB, 0x6F, 0xBF, 0x51, 0x69}}, L"windows.storage.dll" },
+  /* Win10's configurable "This PC" drives folder: the instance class behind "Removable Storage Devices" {A6482830} (KnownFolders.RemovableDevices
+     parses shell:::{A6482830}; its Instance\InitPropertyBag, copied by wxrsetup register, keeps removable and optical drives). Not on Win7. */
+  { {0x5E5F29CE, 0xE0A8, 0x49D3, {0xAF, 0x32, 0x7A, 0x7B, 0xDC, 0x17, 0x34, 0x78}}, L"windows.storage.dll" },
   /* Memory Mapped Cache Mgr (property schema cache): Win10 propsys asks it for a Win10 interface; Win7's (Win7 propsys) has none ->
      Win10 propsys has no schema (PSGetNameFromPropertyKey E_NOINTERFACE even for System.ItemNameDisplay). */
   { {0x1F486A52, 0x3CB1, 0x48FD, {0x8F, 0x50, 0xB8, 0xDC, 0x30, 0x0D, 0x9F, 0x9D}}, L"propsys.dll", 1 },
@@ -44,6 +63,10 @@ static const struct { GUID clsid; const WCHAR *dll; int prefer; } g_comcls[] = {
   /* "Property System Both Class Factory" (ICreateObject): Win10 propsys CreateObjectWithCachedFactory creates its classes through it
      (MTA path). Win7 registers it to Win7 propsys, which does not know the Win10 classes (PropertyKeyStore) -> CLASSNOTREG */
   { {0x76765B11, 0x3F95, 0x4AF2, {0xAC, 0x9D, 0xEA, 0x55, 0xD8, 0x99, 0x4F, 0x1A}}, L"propsys.dll", 1 },
+  /* CLSID_PropertySystem (PSGetPropertySystem creates it with CoCreateInstance): Win7 registers it to Win7 propsys, so Win10 callers
+     enumerated Win7's schema. Win10 StructuredQuery builds its parser schema from that list and skipped nearly every property (Win7's
+     search info) -> a 19 KB schema, IQueryParserManager::InitializeOptions E_INVALIDARG, no device selector could be parsed. */
+  { {0xB8967F85, 0x58AE, 0x4F46, {0x9F, 0xB2, 0x5D, 0x79, 0x04, 0x79, 0x8F, 0x4B}}, L"propsys.dll", 1 },
   /* PSFactoryBuffer of OneCoreUAPCommonProxyStub.dll (Win10 proxy/stubs; registered in-process by ps_ensure) */
   { {0x95E15D0A, 0x66E6, 0x93D9, {0xC5, 0x3C, 0x76, 0xE6, 0x21, 0x9D, 0x33, 0x41}}, L"OneCoreUAPCommonProxyStub.dll" },   /* StorageItem custom marshaler (CoUnmarshalInterface fallback) */   /* ConditionFactory (IConditionFactory2): Win7's gave E_INVALIDARG to Windows.Storage's StorageFile checks */
 };
@@ -155,6 +178,21 @@ static void mf_register_local(void)
     if (a) { HRESULT x = rbsh(L".mp3", NULL, a), y = rbsh(NULL, L"audio/mpeg", a), z = rbsh(NULL, L"audio/mp3", a);
       slog("[mf] MP3 byte stream handler registered locally -> 0x%08lX 0x%08lX 0x%08lX", (unsigned long)x, (unsigned long)y, (unsigned long)z);
       ((IUnknown *)a)->lpVtbl->Release((IUnknown *)a); } }
+  /* audio encoders for CD ripping that Win7's registry does not list (the AAC encoder it does list): FLAC, ALAC and the MP3 ACM wrapper,
+     with the type pairs Win10 registers (input Audio/PCM) */
+  { static const GUID cat_audio_enc = {0x91C64BD0, 0xF91E, 0x4D8C, {0x92, 0x76, 0xDB, 0x24, 0x82, 0x79, 0xD9, 0x75}};
+    static const GUID in_pcm[2] = { {0x73647561, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}}, {0x00000001, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}} };
+    static const GUID out_flac[2] = { {0x73647561, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}}, {0x0000F1AC, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}} };
+    static const GUID out_mp3[2] = { {0x73647561, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}}, {0x00000055, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}} };
+    static const GUID out_alac[4] = { {0x73647561, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}}, {0x00006C61, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}},
+                                      {0x73647561, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}}, {0x63616C61, 0, 0x10, {0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71}} };
+    static const GUID enc_flac = {0x128509E9, 0xC44E, 0x45DC, {0x95, 0xE9, 0xC2, 0x55, 0xB8, 0xF4, 0x66, 0xA6}};
+    static const GUID enc_alac = {0x9AB6A28C, 0x748E, 0x4B6A, {0xBF, 0xFF, 0xCC, 0x44, 0x3B, 0x8E, 0x8F, 0xB4}};
+    static const GUID enc_mp3 = {0x11103421, 0x354C, 0x4CCA, {0xA7, 0xA3, 0x1A, 0xFF, 0x9A, 0x5B, 0x67, 0x01}};
+    HRESULT f = rmft(&enc_flac, &cat_audio_enc, L"Microsoft FLAC Audio Encoder MFT", 0, 1, in_pcm, 1, out_flac);
+    HRESULT l = rmft(&enc_alac, &cat_audio_enc, L"Microsoft ALAC Audio Encoder MFT", 0, 1, in_pcm, 2, out_alac);
+    HRESULT m = rmft(&enc_mp3, &cat_audio_enc, L"MP3 Encoder ACM Wrapper MFT", 0, 1, in_pcm, 1, out_mp3);
+    slog("[mf] audio encoders registered locally (FLAC, ALAC, MP3) -> 0x%08lX 0x%08lX 0x%08lX", (unsigned long)f, (unsigned long)l, (unsigned long)m); }
 }
 /* Win10 windows.storage CShellItem::Save (its marshal-by-value) refuses RPC_E_WRONG_THREAD when the item is used outside the apartment that
    created it - except in explorer.exe, where a global (RVA 0x726C94 in 10.0.19041 windows.storage, 1 = enforce, 2 = off) turns the check

@@ -28,6 +28,12 @@
 \Windows\System32\mfcore.dll
 \Windows\System32\mfmediaengine.dll
 \Windows\System32\mfmp4srcsnk.dll
+\Windows\System32\mfnetcore.dll
+\Windows\System32\mftranscode.dll
+\Windows\System32\mfasfsrcsnk.dll
+\Windows\System32\mfAACEnc.dll
+\Windows\System32\MSFlacEncoder.dll
+\Windows\System32\MSAlacEncoder.dll
 \Windows\System32\mfsrcsnk.dll
 \Windows\System32\mp3dmod.dll
 \Windows\System32\mfperfhelper.dll
@@ -62,6 +68,7 @@
 \Windows\System32\WindowManagementAPI.dll
 \Windows\System32\windows.applicationmodel.background.timebroker.dll
 \Windows\System32\Windows.ApplicationModel.dll
+\Windows\System32\Windows.Devices.Custom.dll
 \Windows\System32\Windows.Devices.Enumeration.dll
 \Windows\System32\Windows.Globalization.dll
 \Windows\System32\Windows.Globalization.Fontgroups.dll

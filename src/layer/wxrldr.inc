@@ -592,9 +592,96 @@ static void wxr_fix_winui_input(WxrMod_ *r) {
     memcpy(f, ret1, sizeof ret1); VirtualProtect(f, sizeof ret1, old, &old); FlushInstructionCache(GetCurrentProcess(), f, sizeof ret1);
     slog("[ldr] Microsoft.UI.Input (%s): IsPointerInputOnUIThread -> true (mouse input emulated on the UI thread)", builds[i].what); return; }
   slog("[ldr] Microsoft.UI.Input: unknown build, pointer input stays on the input thread (clicks will not work)"); }
+/* every IAT slot of a WXR module that holds fn_old gets fn_new (matches by bound address: name and ordinal imports alike); delay-load
+   slots count once bound (ResolveDelayLoadsFromDll first) */
+static int wxr_iat_swap1(ULONGLONG *ft, void *fn_old, void *fn_new) { int n = 0;
+  for (; *ft; ft++) { DWORD old; if (*ft != (ULONGLONG)fn_old) continue;
+    if (VirtualProtect(ft, sizeof *ft, PAGE_READWRITE, &old)) { *ft = (ULONGLONG)fn_new; VirtualProtect(ft, sizeof *ft, old, &old); n++; } }
+  return n; }
+static int wxr_iat_swap(WxrMod_ *r, void *fn_old, void *fn_new) {
+  IMAGE_NT_HEADERS64 *nt = wxr_nt(r->base); IMAGE_DATA_DIRECTORY dd; IMAGE_IMPORT_DESCRIPTOR *id; const WXRDLY_ *dl; int n = 0;
+  if (!nt) return 0; dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  for (id = (IMAGE_IMPORT_DESCRIPTOR *)(r->base + dd.VirtualAddress); dd.VirtualAddress && id->Name; id++) n += wxr_iat_swap1((ULONGLONG *)(r->base + id->FirstThunk), fn_old, fn_new);
+  dd = nt->OptionalHeader.DataDirectory[13];
+  for (dl = (const WXRDLY_ *)(r->base + dd.VirtualAddress); dd.VirtualAddress && dl->DllNameRVA; dl++) n += wxr_iat_swap1((ULONGLONG *)(r->base + dl->ImportAddressTableRVA), fn_old, fn_new);
+  return n; }
+/* <root>\Users\<user>\AppData\Local (created): the local appdata of Win10 components whose caches would otherwise collide with Win7's */
+static int wxr_user_localappdata(WCHAR *p) {
+  static const WCHAR *const sub[] = { L"", L"\\AppData", L"\\AppData\\Local" }; WCHAR user[128]; DWORD un = 128; int k;
+  if (!GetUserNameW(user, &un)) return 0;
+  for (k = 0; k < 3; k++) { _snwprintf(p, MAX_PATH, L"%ls\\Users\\%ls%ls", g_wxr_root, user, sub[k]); p[MAX_PATH - 1] = 0; CreateDirectoryW(p, NULL); }
+  return 1; }
+/* Win10 propsys keeps its property schema cache in %ProgramData%\Microsoft\Windows\Caches with Global\ objects named after that path
+   (GetCachePath, GetObjectNamePrefix) - the files and objects Win7's propsys uses, in the same format (cversions.2). Win10 propsys took
+   Win7's cached global mapping as valid and never merged its own system schema (SystemResources\propsys.dll.mun): Win10-only names such
+   as System.Devices.InterfaceClassGuid did not resolve (0x8002802B), so Windows.Devices.Enumeration could not parse a device selector
+   (Media Player's CD drive lookup). Two changes, for the image's propsys only:
+     - its ProgramData is <root>\ProgramData: its own Win10 cache (built-in schema plus the .propdesc files registered on this machine);
+     - its shared objects are Local\ (Windows' own prefix for per-user caches): a user process may not create Global\ file mappings
+       (no SeCreateGlobalPrivilege; Windows builds the Global\ cache at setup), so it could not build that cache and every process ran
+       without one. GetObjectNamePrefix(flags) returns Local\ for bit 0: `and ecx, 1` -> `or ecx, 1` (19041.3803, bytes checked). */
+static DWORD WINAPI wxr_propsys_getenv(LPCWSTR name, LPWSTR buf, DWORD n) {
+  WCHAR p[MAX_PATH]; DWORD l;
+  if (!name || lstrcmpiW(name, L"ProgramData")) return GetEnvironmentVariableW(name, buf, n);
+  _snwprintf(p, MAX_PATH, L"%ls\\ProgramData", g_wxr_root); p[MAX_PATH - 1] = 0; l = (DWORD)lstrlenW(p);
+  if (!buf || n <= l) return l + 1;
+  lstrcpyW(buf, p); return l; }
+static void wxr_fix_propsys(WxrMod_ *r) {
+  static const BYTE pfx[] = { 0x83, 0xE1, 0x01, 0x48, 0x8D, 0x15, 0xB2, 0xC7, 0x0A, 0x00, 0x84, 0xC9, 0x74, 0x09 };   /* GetObjectNamePrefix, RVA 0x138F0 */
+  BYTE *f = r->base + 0x138F0; DWORD old; int a, local = 0;
+  if (_wcsnicmp(r->path, g_wxr_img, lstrlenW(g_wxr_img))) return;   /* the image's propsys only */
+  if (r->size > 0x13900 && !memcmp(f, pfx, sizeof pfx) && VirtualProtect(f, 3, PAGE_EXECUTE_READWRITE, &old)) {
+    f[1] = 0xC9; VirtualProtect(f, 3, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 3); local = 1; }
+  if (!local) { slog("[ldr] propsys: unknown build, schema cache left as it is (shared with Win7's)"); return; }
+  a = wxr_iat_swap(r, (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetEnvironmentVariableW"), (void *)wxr_propsys_getenv);
+  if (GetModuleHandleA("kernelbase.dll")) a += wxr_iat_swap(r, (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "GetEnvironmentVariableW"), (void *)wxr_propsys_getenv);
+  slog("[ldr] propsys: own schema cache in %ls\\ProgramData, Local\\ objects (%d import(s))", g_wxr_root, a); }
+/* Win10 StructuredQuery (the AQS parser: Windows.Devices.Enumeration selectors, Windows.Storage queries) keeps its compiled schema in
+   <local appdata>\Microsoft\Windows\<LCID>\StructuredQuerySchema.bin - the file Win7's StructuredQuery writes from Win7's property schema.
+   Win10's loaded Win7's file: Win10-only properties were unknown words (System.Devices.InterfaceClassGuid:=... -> "Full text search is
+   not supported", E_INVALIDARG). Its local appdata is <root>\Users\<user>\AppData\Local, where it builds its own from Win10 propsys. */
+static HRESULT WINAPI wxr_sq_profpath(DWORD type, HANDLE tok, WCHAR *buf, DWORD cch) {
+  WCHAR p[MAX_PATH];
+  if (type == 8 && wxr_user_localappdata(p)) { if (!buf || (DWORD)lstrlenW(p) + 1 > cch) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); lstrcpyW(buf, p); return S_OK; }
+  return GetBasicProfileFolderPath(type, tok, buf, cch); }
+static void wxr_fix_structuredquery(WxrMod_ *r) {
+  int n; if (_wcsnicmp(r->path, g_wxr_img, lstrlenW(g_wxr_img))) return;
+  ResolveDelayLoadsFromDll(r->base, "profapi.dll", 0);   /* GetBasicProfileFolderPath is a delay import (profapi #104) */
+  n = wxr_iat_swap(r, (void *)GetBasicProfileFolderPath, (void *)wxr_sq_profpath);
+  slog("[ldr] StructuredQuery: schema binary under %ls\\Users\\<user>\\AppData\\Local (%d import(s))", g_wxr_root, n); }
+/* Windows.Devices.Custom (CustomDevice: Media Player's CD access): device opens and IOCTLs logged - the first 60 calls, then every
+   failure other than pending I/O, and every open/cancel (diagnosing CD ripping) */
+static BOOL WINAPI wxr_cd_ioctl(HANDLE h, DWORD code, void *in, DWORD nin, void *out, DWORD nout, DWORD *ret, OVERLAPPED *ov) {
+  static volatile LONG n; BOOL ok = DeviceIoControl(h, code, in, nin, out, nout, ret, ov); DWORD le = GetLastError(); LONG k = InterlockedIncrement(&n);
+  if (k <= 60 || (!ok && le != ERROR_IO_PENDING)) slog("[cdio] #%ld IOCTL 0x%08lX in %lu out %lu -> %d err %lu", k, code, nin, nout, ok, ok ? 0 : le);
+  SetLastError(le); return ok; }
+static HANDLE WINAPI wxr_cd_open(LPCWSTR p, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE t) {
+  HANDLE h = CreateFileW(p, acc, share, sa, disp, fl, t); DWORD le = GetLastError();
+  slog("[cdio] open %ls access 0x%lX share 0x%lX flags 0x%lX -> %p err %lu", p ? p : L"(null)", acc, share, fl, (void *)h, h == INVALID_HANDLE_VALUE ? le : 0);
+  SetLastError(le); return h; }
+static BOOL WINAPI wxr_cd_cancel(HANDLE h, OVERLAPPED *ov) { BOOL ok = CancelIoEx(h, ov); DWORD le = GetLastError(); slog("[cdio] CancelIoEx -> %d err %lu", ok, ok ? 0 : le); SetLastError(le); return ok; }
+typedef void (WINAPI *PCDCB_)(void *, void *, void *, ULONG, ULONG_PTR, void *);
+static PCDCB_ g_cd_cb;
+static void WINAPI wxr_cd_done(void *inst, void *ctx, void *ov, ULONG res, ULONG_PTR bytes, void *io) {   /* CustomDeviceServer::ThreadpoolCallback */
+  static volatile LONG n; LONG k = InterlockedIncrement(&n);
+  if (k <= 60 || res) slog("[cdio] completion #%ld result %lu bytes %Iu", k, res, bytes);
+  g_cd_cb(inst, ctx, ov, res, bytes, io); }
+static void wxr_fix_customdevice(WxrMod_ *r) {
+  static const char *const mods[2] = { "kernel32.dll", "kernelbase.dll" }; int a = 0, b = 0, c = 0, k;
+  static const BYTE pro[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x41, 0x8B, 0x40, 0x20 };   /* 19041.3803, RVA 0x1290 */
+  if (r->size > 0x1300) g_cd_cb = (PCDCB_)wxr_hook(r->base + 0x1290, pro, sizeof pro, (void *)wxr_cd_done);
+  slog("[ldr] Windows.Devices.Custom: completion callback %s", g_cd_cb ? "logged" : "not hooked (unknown build)");
+  for (k = 0; k < 2; k++) { HMODULE m = GetModuleHandleA(mods[k]); if (!m) continue;
+    a += wxr_iat_swap(r, (void *)GetProcAddress(m, "DeviceIoControl"), (void *)wxr_cd_ioctl);
+    c += wxr_iat_swap(r, (void *)GetProcAddress(m, "CancelIoEx"), (void *)wxr_cd_cancel); }
+  b = wxr_iat_swap(r, (void *)CreateFileW, (void *)wxr_cd_open);   /* the layer's (forced) CreateFileW */
+  slog("[ldr] Windows.Devices.Custom: device I/O logged (%d/%d/%d import(s))", a, b, c); }
 /* module fixups that used to be file patches or fixed-address code elsewhere */
 static void wxr_fixups(WxrMod_ *r) {
   const WCHAR *n = r->path, *p; for (p = r->path; *p; p++) if (*p == L'\\' || *p == L'/') n = p + 1;
   if (!lstrcmpiW(n, L"Windows.UI.Xaml.dll")) wxr_fix_alphamask(r);
   else if (!lstrcmpiW(n, L"twinapi.appcore.dll")) wxr_fix_titlebar(r);
-  else if (!lstrcmpiW(n, L"Microsoft.UI.Input.dll")) wxr_fix_winui_input(r); }
+  else if (!lstrcmpiW(n, L"Microsoft.UI.Input.dll")) wxr_fix_winui_input(r);
+  else if (!lstrcmpiW(n, L"propsys.dll")) wxr_fix_propsys(r);
+  else if (!lstrcmpiW(n, L"StructuredQuery.dll")) wxr_fix_structuredquery(r);
+  else if (!lstrcmpiW(n, L"Windows.Devices.Custom.dll") && GetEnvironmentVariableA("WXR_CDIOLOG", NULL, 0)) wxr_fix_customdevice(r); }
