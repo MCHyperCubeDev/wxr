@@ -91,7 +91,25 @@ __declspec(dllexport) BOOL WINAPI IsOneCoreTransformMode(void) { return FALSE; }
 __declspec(dllexport) BOOL WINAPI OOBEComplete(BOOL *c) { if (c) *c = TRUE; return TRUE; }
 __declspec(dllexport) BOOL WINAPI IsApiSetImplemented(PCSTR n) { slog("[impl] IsApiSetImplemented(%s) -> FALSE", n ? n : "?"); return FALSE; }
 __declspec(dllexport) HRESULT WINAPI CapabilityCheck(HANDLE tok, PCWSTR cap, BOOL *has) { (void)tok;(void)cap; if (has) *has = TRUE; return S_OK; }
-__declspec(dllexport) UINT32 WINAPI GetScaleFactorForDevice(int type) { (void)type; return 100; }
+/* Windows 10 exposes DPI mostly as a scale enum (100, 125, 150...), while Win7 only knows the session/system DPI.
+   Normalize it to the same enum so XAML, MRM image selection and the window-placement code all use one number. */
+static UINT wxr_system_dpi(void) {
+  HDC dc = GetDC(NULL); int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+  if (dc) ReleaseDC(NULL, dc);
+  return dpi > 0 ? (UINT)dpi : 96;
+}
+static UINT wxr_scale_factor_for_dpi(UINT dpi) {
+  static const UINT ok[] = {100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500};
+  UINT pct = dpi * 100 / 96, best = 100, i;
+  for (i = 0; i < sizeof ok / sizeof ok[0]; i++) if (abs((int)ok[i] - (int)pct) < abs((int)best - (int)pct)) best = ok[i];
+  return best;
+}
+static UINT wxr_system_scale_factor(void) { return wxr_scale_factor_for_dpi(wxr_system_dpi()); }
+__declspec(dllexport) UINT32 WINAPI GetScaleFactorForDevice(int type) {
+  UINT scale = wxr_system_scale_factor(); static volatile LONG nlog;
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetScaleFactorForDevice(%d) -> %u%%", type, scale);
+  return scale;
+}
 __declspec(dllexport) void WINAPI TerminateProcessOnMemoryExhaustion(SIZE_T n) { (void)n; TerminateProcess(GetCurrentProcess(), (UINT)STATUS_NO_MEMORY); }
 __declspec(dllexport) DWORD WINAPI GetPersistedRegistryValueW(PCWSTR a, PCWSTR b, PVOID c, PVOID d) { (void)a;(void)b;(void)c;(void)d; STUB_LOG("GetPersistedRegistryValueW"); return ERROR_FILE_NOT_FOUND; }
 __declspec(dllexport) HRESULT WINAPI SHLoadIndirectString(PCWSTR src, PWSTR out, UINT cch, PVOID *reserved) {
@@ -147,11 +165,7 @@ __declspec(dllexport) HRESULT WINAPI InstantiateComponentFromPackage(void *a, vo
 __declspec(dllexport) HRESULT WINAPI GetServerForPMP(void **out) { if (out) *out = NULL; return HRESULT_FROM_WIN32(ERROR_NOT_FOUND); }
 __declspec(dllexport) HRESULT WINAPI RequireNetworkDuringMediaTaskCompletion(DWORD a, void *b) { (void)a; (void)b; return S_OK; }   /* callers pre-zero the BOOL */
 /* GetCurrentPackageInfo/2/3, the *Context APIs, GetStagedPackagePathByFullName(2), AppXGetOSMaxVersionTested: see wxrpackage.inc */
-/* GetPackageResourcesProperty(ctx, id, UINT32 *size, void *buf, UINT32 *flags): Win10 reads a property list kept in the context and answers
-   ERROR_NOT_FOUND for ids 1-6 it does not hold. We hold none. (As a "no package" stub it became an InvalidOperationException in the Store.) */
-__declspec(dllexport) LONG WINAPI GetPackageResourcesProperty(void *ctx, ULONG id, UINT32 *size, void *buf, UINT32 *flags) {
-  static LONG n; (void)flags; if (!ctx || !size || (*size && !buf)) return ERROR_INVALID_PARAMETER;
-  if (InterlockedIncrement(&n) <= 8) slog("[pkg] GetPackageResourcesProperty(id %lu) -> not found", id); return (id >= 1 && id <= 6) ? ERROR_NOT_FOUND : ERROR_INVALID_PARAMETER; }
+/* GetPackageResourcesProperty is implemented with the package manifest properties in wxrpackage.inc. */
 PKGSTUB(GetSystemMetadataPathForPackage)
 PKGSTUB(GetPackageStatusForUser) PKGSTUB(GetStagedPackageOrigin)
 

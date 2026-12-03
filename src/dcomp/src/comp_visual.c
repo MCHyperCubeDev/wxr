@@ -25,6 +25,16 @@ CObj *comp_create_compositor(void) { return comp_new(CLS_Compositor, NULL); }
 HRESULT STDMETHODCALLTYPE CI_(ICompositor, CreateContainerVisual)(W(ICompositor) *This, W(IContainerVisual) **r) { return create(This, CLS_ContainerVisual, &IID_(IContainerVisual), (void **)r); }
 HRESULT STDMETHODCALLTYPE CI_(ICompositor, CreateSpriteVisual)(W(ICompositor) *This, W(ISpriteVisual) **r) { return create(This, CLS_SpriteVisual, &IID_(ISpriteVisual), (void **)r); }
 HRESULT STDMETHODCALLTYPE CI_(ICompositor, CreateColorBrush)(W(ICompositor) *This, W(ICompositionColorBrush) **r) { HRESULT hr = create(This, CLS_CompositionColorBrush, &IID_(ICompositionColorBrush), (void **)r); return hr; }
+HRESULT STDMETHODCALLTYPE CI_(ICompositor2, CreateBackdropBrush)(W(ICompositor2) *This, W(ICompositionBackdropBrush) **r)
+{
+    HRESULT hr = create(This, CLS_CompositionBackdropBrush, &IID_(ICompositionBackdropBrush), (void **)r);
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE CI_(ICompositor3, CreateHostBackdropBrush)(W(ICompositor3) *This, W(ICompositionBackdropBrush) **r)
+{
+    HRESULT hr = create(This, CLS_CompositionBackdropBrush, &IID_(ICompositionBackdropBrush), (void **)r);
+    return hr;
+}
 HRESULT STDMETHODCALLTYPE CI_(ICompositor, CreateColorBrush_2)(W(ICompositor) *This, Col c, W(ICompositionColorBrush) **r)
 {
     HRESULT hr = create(This, CLS_CompositionColorBrush, &IID_(ICompositionColorBrush), (void **)r);
@@ -160,6 +170,7 @@ static void container_destroy(CObj *o)
     for (i = 0; i < c->nkids; i++) { c->kids[i]->parent = NULL; comp_release(&c->kids[i]->o); }
     if (c->kids) HeapFree(GetProcessHeap(), 0, c->kids);
 }
+static void layer_destroy(CObj *o) { Layer *l = (Layer *)o; if (l->effect) comp_release(l->effect); container_destroy(o); }
 static void coll_destroy(CObj *o)
 {
     VisualColl *k = (VisualColl *)o;
@@ -257,7 +268,11 @@ HRESULT comp_visual_coll_first(CObj *coll, void **result)
 /* ============================ SpriteVisual ============================ */
 static void sprite_destroy(CObj *o) { Sprite *s = (Sprite *)o; if (s->brush) comp_release(s->brush); if (s->shadow) comp_release(s->shadow); }
 HRESULT STDMETHODCALLTYPE CI_(ISpriteVisual, get_Brush)(W(ISpriteVisual) *This, W(ICompositionBrush) **r) { return comp_return(((Sprite *)OBJ_OF(This))->brush, &IID_(ICompositionBrush), (void **)r); }
-HRESULT STDMETHODCALLTYPE CI_(ISpriteVisual, put_Brush)(W(ISpriteVisual) *This, W(ICompositionBrush) *v) { comp_assign(&((Sprite *)OBJ_OF(This))->brush, v ? OBJ_OF(v) : NULL); INVALIDATE(OBJ_OF(This)); return S_OK; }
+HRESULT STDMETHODCALLTYPE CI_(ISpriteVisual, put_Brush)(W(ISpriteVisual) *This, W(ICompositionBrush) *v)
+{
+    CObj *o = OBJ_OF(This), *brush = v ? comp_obj_of_any(v, "SpriteVisual.put_Brush") : NULL;
+    comp_assign(&((Sprite *)o)->brush, brush); INVALIDATE(o); return S_OK;
+}
 HRESULT STDMETHODCALLTYPE CI_(ISpriteVisual2, get_Shadow)(W(ISpriteVisual2) *This, W(ICompositionShadow) **r) { return comp_return(((Sprite *)OBJ_OF(This))->shadow, &IID_(ICompositionShadow), (void **)r); }
 HRESULT STDMETHODCALLTYPE CI_(ISpriteVisual2, put_Shadow)(W(ISpriteVisual2) *This, W(ICompositionShadow) *v) { comp_assign(&((Sprite *)OBJ_OF(This))->shadow, v ? OBJ_OF(v) : NULL); INVALIDATE(OBJ_OF(This)); return S_OK; }
 
@@ -291,6 +306,7 @@ static void stopcoll_destroy(CObj *o) { StopColl *c = (StopColl *)o; UINT32 i; f
 static void grad_init(CObj *o)
 {
     GradBrush *g = (GradBrush *)o; g->scale.X = g->scale.Y = 1.0f; g->end.X = g->end.Y = 1.0f; g->tm.M11 = g->tm.M22 = 1.0f;
+    g->mapping = Windows_UI_Composition_CompositionMappingMode_Relative;
     g->stopsObj = comp_new(CLS_CompositionColorGradientStopCollection, o->comp); g->stops = (StopColl *)g->stopsObj;
 }
 static void grad_destroy(CObj *o) { GradBrush *g = (GradBrush *)o; if (g->stopsObj) comp_release(g->stopsObj); }
@@ -346,6 +362,7 @@ void comp_register_impls_visual(void)
     g_impl[CLS_Visual].size = sizeof(Visual); g_impl[CLS_Visual].init = visual_init; g_impl[CLS_Visual].destroy = visual_destroy;
     g_impl[CLS_ContainerVisual].size = sizeof(Container); g_impl[CLS_ContainerVisual].destroy = container_destroy;
     g_impl[CLS_SpriteVisual].size = sizeof(Sprite); g_impl[CLS_SpriteVisual].destroy = sprite_destroy;
+    g_impl[CLS_LayerVisual].size = sizeof(Layer); g_impl[CLS_LayerVisual].destroy = layer_destroy;
     g_impl[CLS_VisualCollection].size = sizeof(VisualColl); g_impl[CLS_VisualCollection].destroy = coll_destroy;
     g_impl[CLS_CompositionClip].init = clip_init;
     g_impl[CLS_CompositionColorBrush].size = sizeof(ColorBrush);

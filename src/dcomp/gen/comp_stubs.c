@@ -19,14 +19,6 @@ HRESULT STDMETHODCALLTYPE CI_ICompositor2_CreateAmbientLight(Windows_UI_Composit
       { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(inert object) ICompositor2.CreateAmbientLight -> AmbientLight\n"); }
       hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
 }
-HRESULT STDMETHODCALLTYPE CI_ICompositor2_CreateBackdropBrush(Windows_UI_Composition_ICompositor2* This, Windows_UI_Composition_ICompositionBackdropBrush** result) {
-    (void)This;
-    if (result) memset(result, 0, sizeof(*result));
-    { CObj *c = OBJ_OF(This), *o; HRESULT hr; if (!result) return E_POINTER;
-      o = comp_new(CLS_CompositionBackdropBrush, c->cls == CLS_Compositor ? c : c->comp); if (!o) return E_OUTOFMEMORY;
-      { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(inert object) ICompositor2.CreateBackdropBrush -> CompositionBackdropBrush\n"); }
-      hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
-}
 HRESULT STDMETHODCALLTYPE CI_ICompositor2_CreateDistantLight(Windows_UI_Composition_ICompositor2* This, Windows_UI_Composition_IDistantLight** result) {
     (void)This;
     if (result) memset(result, 0, sizeof(*result));
@@ -91,14 +83,6 @@ HRESULT STDMETHODCALLTYPE CI_ICompositor2_CreateSpotLight(Windows_UI_Composition
       { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(inert object) ICompositor2.CreateSpotLight -> SpotLight\n"); }
       hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
 }
-HRESULT STDMETHODCALLTYPE CI_ICompositor3_CreateHostBackdropBrush(Windows_UI_Composition_ICompositor3* This, Windows_UI_Composition_ICompositionBackdropBrush** result) {
-    (void)This;
-    if (result) memset(result, 0, sizeof(*result));
-    { CObj *c = OBJ_OF(This), *o; HRESULT hr; if (!result) return E_POINTER;
-      o = comp_new(CLS_CompositionBackdropBrush, c->cls == CLS_Compositor ? c : c->comp); if (!o) return E_OUTOFMEMORY;
-      { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(inert object) ICompositor3.CreateHostBackdropBrush -> CompositionBackdropBrush\n"); }
-      hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
-}
 HRESULT STDMETHODCALLTYPE CI_ICompositor4_CreateSpringScalarAnimation(Windows_UI_Composition_ICompositor4* This, Windows_UI_Composition_ISpringScalarNaturalMotionAnimation** result) {
     (void)This;
     if (result) memset(result, 0, sizeof(*result));
@@ -145,14 +129,6 @@ HRESULT STDMETHODCALLTYPE CI_ICompositor5_CreateBounceVector3Animation(Windows_U
     { CObj *c = OBJ_OF(This), *o; HRESULT hr; if (!result) return E_POINTER;
       o = comp_new(CLS_BounceVector3NaturalMotionAnimation, c->cls == CLS_Compositor ? c : c->comp); if (!o) return E_OUTOFMEMORY;
       { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(inert object) ICompositor5.CreateBounceVector3Animation -> BounceVector3NaturalMotionAnimation\n"); }
-      hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
-}
-HRESULT STDMETHODCALLTYPE CI_ICompositor5_CreatePathKeyFrameAnimation(Windows_UI_Composition_ICompositor5* This, Windows_UI_Composition_IPathKeyFrameAnimation** result) {
-    (void)This;
-    if (result) memset(result, 0, sizeof(*result));
-    { CObj *c = OBJ_OF(This), *o; HRESULT hr; if (!result) return E_POINTER;
-      o = comp_new(CLS_PathKeyFrameAnimation, c->cls == CLS_Compositor ? c : c->comp); if (!o) return E_OUTOFMEMORY;
-      { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(inert object) ICompositor5.CreatePathKeyFrameAnimation -> PathKeyFrameAnimation\n"); }
       hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
 }
 HRESULT STDMETHODCALLTYPE CI_ICompositor5_CreateViewBox(Windows_UI_Composition_ICompositor5* This, Windows_UI_Composition_ICompositionViewBox** result) {
@@ -229,14 +205,13 @@ HRESULT STDMETHODCALLTYPE CI_Windows_Foundation_IClosable_Close(Windows_Foundati
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE CI_ILayerVisual_get_Effect(Windows_UI_Composition_ILayerVisual* This, Windows_UI_Composition_ICompositionEffectBrush** result) {
-    (void)This;
-    if (result) memset(result, 0, sizeof(*result));
-    { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(no-op, returns S_OK) ILayerVisual.get_Effect\n"); }
-    return S_OK;
+    Layer *l = (Layer *)OBJ_OF(This);
+    return comp_return(l->effect, &IID_Windows_UI_Composition_ICompositionEffectBrush, (void **)result);
 }
 HRESULT STDMETHODCALLTYPE CI_ILayerVisual_put_Effect(Windows_UI_Composition_ILayerVisual* This, Windows_UI_Composition_ICompositionEffectBrush* value) {
-    (void)This;
-    { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(no-op, returns S_OK) ILayerVisual.put_Effect\n"); }
+    Layer *l = (Layer *)OBJ_OF(This);
+    comp_assign(&l->effect, value ? OBJ_OF(value) : NULL);
+    INVALIDATE(OBJ_OF(This));
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE CI_ILayerVisual2_get_Shadow(Windows_UI_Composition_ILayerVisual2* This, Windows_UI_Composition_ICompositionShadow** result) {
@@ -1598,16 +1573,6 @@ HRESULT STDMETHODCALLTYPE CI_Interactions_IInteractionSourceConfiguration_put_Sc
 }
 
 /* ---- CompositionVisualSurface (added by regenerating with gen_comp.py; merged by hand) ---- */
-HRESULT STDMETHODCALLTYPE CI_IPathKeyFrameAnimation_InsertKeyFrame(Windows_UI_Composition_IPathKeyFrameAnimation* This, float normalizedProgressKey, Windows_UI_Composition_ICompositionPath* path) {
-    (void)This;
-    { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(no-op, returns S_OK) IPathKeyFrameAnimation.InsertKeyFrame\n"); }
-    return S_OK;
-}
-HRESULT STDMETHODCALLTYPE CI_IPathKeyFrameAnimation_InsertKeyFrame_2(Windows_UI_Composition_IPathKeyFrameAnimation* This, float normalizedProgressKey, Windows_UI_Composition_ICompositionPath* path, Windows_UI_Composition_ICompositionEasingFunction* easingFunction) {
-    (void)This;
-    { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("UNIMPLEMENTED(no-op, returns S_OK) IPathKeyFrameAnimation.InsertKeyFrame_2\n"); }
-    return S_OK;
-}
 HRESULT STDMETHODCALLTYPE CI_INaturalMotionAnimation_get_DelayBehavior(Windows_UI_Composition_INaturalMotionAnimation* This, Windows_UI_Composition_AnimationDelayBehavior* result) {
     (void)This;
     if (result) memset(result, 0, sizeof(*result));

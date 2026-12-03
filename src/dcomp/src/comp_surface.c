@@ -60,10 +60,21 @@ typedef struct DSInteropVtbl { HRESULT (STDMETHODCALLTYPE *QueryInterface)(void 
 static HRESULT ds_get_rt(DSurface *s, ID2D1DCRenderTarget **out)
 {
     D2D1_RENDER_TARGET_PROPERTIES rp; ID2D1Factory *f = comp_d2d_factory(); HRESULT hr;
+    HDC screen; int dpi = 96; char override[16];
     if (s->rt) { *out = (ID2D1DCRenderTarget *)s->rt; return S_OK; }
     if (!f) return E_FAIL;
     memset(&rp, 0, sizeof rp); rp.type = D2D1_RENDER_TARGET_TYPE_DEFAULT; rp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; rp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-    rp.dpiX = 96.0f; rp.dpiY = 96.0f; rp.usage = D2D1_RENDER_TARGET_USAGE_NONE; rp.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+    /* XAML measures the bitmap returned by BeginDraw in DIPs. On Win7 the drawing surface has no
+       monitor/DPI object of its own, so a fixed 96-DPI render target turns every 150% text surface into
+       a 150%-too-wide layout box. Use the session DPI, the same value reported by our scale APIs. */
+    screen = GetDC(NULL); if (screen) { dpi = GetDeviceCaps(screen, LOGPIXELSX); ReleaseDC(NULL, screen); }
+    if (GetEnvironmentVariableA("WXR_SURFACE_DPI", override, sizeof override)) {
+        int forced = atoi(override);
+        if (forced > 0) dpi = forced;
+    }
+    if (dpi <= 0) dpi = 96;
+    rp.dpiX = (float)dpi; rp.dpiY = (float)dpi;
+    rp.usage = D2D1_RENDER_TARGET_USAGE_NONE; rp.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
     hr = ID2D1Factory_CreateDCRenderTarget(f, &rp, (ID2D1DCRenderTarget **)&s->rt); if (FAILED(hr)) { s->rt = NULL; comp_log("CreateDCRenderTarget failed 0x%08lX\n", (unsigned long)hr); return hr; }
     *out = (ID2D1DCRenderTarget *)s->rt; return S_OK;
 }

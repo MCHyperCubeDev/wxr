@@ -447,7 +447,7 @@ HRESULT dc_visual_qi_extra(CObj *o, REFIID r, void **p)
         {   static const GUID iid_fed2 = {0xFED2B808, 0x5EB4, 0x43A0, {0xAE, 0xA3, 0x35, 0xF6, 0x52, 0x80, 0xF9, 0x1B}};
             if (IsEqualGUID(r, &iid_fed2)) { pt_tables(); return pt_new(o, &iid_fed2, g_noop_vt, p); } }
         /* {BBED8DA5-...}: CPopup::ApplyHostBackdropTreatment (hamburger pane, flyouts) sets the host-backdrop brush through slot 6 and uses the
-           QI result unchecked. Backdrop (acrylic) is not rendered: accepted and ignored */
+           QI result unchecked. */
         {   static const GUID iid_bbed = {0xBBED8DA5, 0x977F, 0x42CB, {0x9B, 0x28, 0xF0, 0xCE, 0xEB, 0xCE, 0xD3, 0xA7}};
             if (IsEqualGUID(r, &iid_bbed)) { pt_tables(); return pt_new(o, &iid_bbed, g_noop_vt, p); } }
     }

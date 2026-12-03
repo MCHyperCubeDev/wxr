@@ -48,14 +48,65 @@ static const char *desc(ULONG_PTR a, char *buf, size_t cap)
 static int in_module(ULONG_PTR a) { int i; for (i = 0; i < g_nmods; i++) if (a >= g_mods[i].base && a < g_mods[i].base + g_mods[i].size) return 1; return 0; }
 
 static void dump_chain(HANDLE proc, HANDLE th, DWORD tid, ULONG_PTR rsp, ULONG_PTR rip);
+
+static void dump_exception_peek(HANDLE proc, const CONTEXT *c)
+{
+    char pk[256], *token;
+    const char *env = getenv("WXR_EXC_PEEK");
+
+    if (!env) return;
+    lstrcpynA(pk, env, sizeof pk);
+    for (token = strtok(pk, ","); token; token = strtok(NULL, ",")) {
+        const char *name = token;
+        char *offset = strchr(token, '+');
+        unsigned long long address = 0, qwords[8] = {0};
+        SIZE_T read = 0;
+        int i;
+
+        if (offset) *offset++ = 0;
+        if (!_stricmp(name, "rax")) address = c->Rax;
+        else if (!_stricmp(name, "rbx")) address = c->Rbx;
+        else if (!_stricmp(name, "rcx")) address = c->Rcx;
+        else if (!_stricmp(name, "rdx")) address = c->Rdx;
+        else if (!_stricmp(name, "rsi")) address = c->Rsi;
+        else if (!_stricmp(name, "rdi")) address = c->Rdi;
+        else if (!_stricmp(name, "r8")) address = c->R8;
+        else if (!_stricmp(name, "r9")) address = c->R9;
+        else if (!_stricmp(name, "rsp")) address = c->Rsp;
+        else if (!_stricmp(name, "rbp")) address = c->Rbp;
+        else if (!_stricmp(name, "r10")) address = c->R10;
+        else if (!_stricmp(name, "r11")) address = c->R11;
+        else if (!_stricmp(name, "r12")) address = c->R12;
+        else if (!_stricmp(name, "r13")) address = c->R13;
+        else if (!_stricmp(name, "r14")) address = c->R14;
+        else if (!_stricmp(name, "r15")) address = c->R15;
+        else continue;
+        if (offset) address += strtoull(offset, NULL, 16);
+        if (address < 0x10000 || !ReadProcessMemory(proc, (void *)(ULONG_PTR)address, qwords, sizeof qwords, &read)) {
+            out("      peek %s unreadable at %p\n", token, (void *)(ULONG_PTR)address);
+            continue;
+        }
+        out("      peek %s:", token);
+        for (i = 0; i < (int)(read / sizeof qwords[0]); i++) out(" %llX", qwords[i]);
+        out("\n");
+    }
+}
+
 static void dump_context(HANDLE proc, DWORD tid, int deep)
 {
     HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid); CONTEXT c; char d[160]; ULONG_PTR stk[96]; SIZE_T n; int i, shown = 0;
     if (!th) return;
     memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
     if (GetThreadContext(th, &c)) {
-        out("      rip=%s rax=%llX rcx=%llX rdx=%llX r8=%llX r9=%llX rsp=%llX\n", desc((ULONG_PTR)c.Rip, d, sizeof d),
-            (unsigned long long)c.Rax, (unsigned long long)c.Rcx, (unsigned long long)c.Rdx, (unsigned long long)c.R8, (unsigned long long)c.R9, (unsigned long long)c.Rsp);
+        out("      rip=%s rax=%llX rcx=%llX rdx=%llX r8=%llX r9=%llX rsp=%llX rbp=%llX rbx=%llX rsi=%llX rdi=%llX\n",
+            desc((ULONG_PTR)c.Rip, d, sizeof d), (unsigned long long)c.Rax, (unsigned long long)c.Rcx,
+            (unsigned long long)c.Rdx, (unsigned long long)c.R8, (unsigned long long)c.R9,
+            (unsigned long long)c.Rsp, (unsigned long long)c.Rbp, (unsigned long long)c.Rbx,
+            (unsigned long long)c.Rsi, (unsigned long long)c.Rdi);
+        out("      r10=%llX r11=%llX r12=%llX r13=%llX r14=%llX r15=%llX\n",
+            (unsigned long long)c.R10, (unsigned long long)c.R11, (unsigned long long)c.R12,
+            (unsigned long long)c.R13, (unsigned long long)c.R14, (unsigned long long)c.R15);
+        if (deep) dump_exception_peek(proc, &c);
         if (deep && ReadProcessMemory(proc, (void *)c.Rsp, stk, sizeof stk, &n)) {
             out("      stack scan:");
             for (i = 0; i < (int)(n / 8) && shown < 12; i++) if (in_module(stk[i])) { out(" %s", desc(stk[i], d, sizeof d)); shown++; }

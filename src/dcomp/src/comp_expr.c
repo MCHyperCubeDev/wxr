@@ -22,7 +22,7 @@ static HRESULT kf_insert_expr(void *This, float t, HSTRING expr, void *easeIface
         if (a->kf) { memcpy(n, a->kf, (size_t)a->nkf * sizeof(KFrame)); HeapFree(GetProcessHeap(), 0, a->kf); } a->kf = n; a->cap = nc;
     }
     memset(&k, 0, sizeof k); k.t = t; k.expr = 1; k.xs = xs; k.ease = easeIface ? OBJ_OF(easeIface) : NULL; if (k.ease) comp_addref(k.ease);
-    for (i = 0; i < a->nkf; i++) if (a->kf[i].t == t) { if (a->kf[i].ease) comp_release(a->kf[i].ease); if (a->kf[i].xs) HeapFree(GetProcessHeap(), 0, a->kf[i].xs); a->kf[i] = k; return S_OK; }
+    for (i = 0; i < a->nkf; i++) if (a->kf[i].t == t) { if (a->kf[i].ease) comp_release(a->kf[i].ease); if (a->kf[i].path) comp_release(a->kf[i].path); if (a->kf[i].xs) HeapFree(GetProcessHeap(), 0, a->kf[i].xs); a->kf[i] = k; return S_OK; }
     for (i = a->nkf; i > 0 && a->kf[i - 1].t > t; i--) a->kf[i] = a->kf[i - 1];
     a->kf[i] = k; a->nkf++; return S_OK;
 }

@@ -77,6 +77,22 @@ static void in_translate(MSG *m)
      window directly: XAML's CoreWindowSubclassProc and CoreWindow's WindowServer both handle WM_POINTER* in the window procedure */
   m->message = newmsg; m->wParam = MAKEWPARAM(IN_POINTER_ID, hi); m->lParam = MAKELPARAM((short)pt.x, (short)pt.y);
 }
+/* A WH_GETMESSAGE hook sees WM_LBUTTONDOWN before user32 turns it into WM_NCLBUTTONDOWN.
+   Rewriting a caption or frame click would therefore bypass Win7's own non-client tracking
+   loop, so drag and the caption buttons stop working. Ask the top-level window's current
+   WM_NCHITTEST result and leave the original mouse message intact outside HTCLIENT. */
+static int in_is_client_mouse(const MSG *m)
+{
+  HWND root; POINT pt; DWORD_PTR hit = HTCLIENT;
+  if (!m || !m->hwnd || !IsWindow(m->hwnd)) return 0;
+  pt.x = (short)LOWORD(m->lParam); pt.y = (short)HIWORD(m->lParam);
+  if (m->message != WM_MOUSEWHEEL && !ClientToScreen(m->hwnd, &pt)) return 0;
+  root = GetAncestor(m->hwnd, GA_ROOT);
+  if (!root) root = m->hwnd;
+  if (!SendMessageTimeoutW(root, WM_NCHITTEST, 0,
+      MAKELPARAM((short)pt.x, (short)pt.y), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &hit)) return 1;
+  return (LRESULT)hit == HTCLIENT;
+}
 /* per-thread state through TlsAlloc: __declspec(thread) variables turned out to be SHARED between threads in wxrsys (the UI thread saw another
    thread's hook and never installed its own) */
 typedef struct { int sending, selective; HHOOK hook; } InTls_;
@@ -116,14 +132,19 @@ static LRESULT CALLBACK in_getmsg_hook(int code, WPARAM wp, LPARAM lp)
         if (m->message != WM_MOUSEMOVE && InterlockedIncrement(&nf) <= 6) slog("[input] WinUI: mouse 0x%x forwarded %p -> input site %p at (%ld,%ld)", m->message, (void *)m->hwnd, (void *)site, pt.x, pt.y);
         if (sp) { t_in_sending = 1; CallWindowProcW(sp, site, m->message, m->wParam, MAKELPARAM((short)pt.x, (short)pt.y)); t_in_sending = 0; m->message = WM_NULL; } }
       return CallNextHookEx(NULL, code, wp, lp); }
-    in_translate(&p);
-    if (p.message != m->message && IsWindow(p.hwnd)) { LRESULT r; static volatile LONG n;
-      /* call the window procedure chain directly: Win7's SendMessage goes through win32k, which does not deliver the Win8 message numbers intact */
-      WNDPROC wproc = (WNDPROC)GetWindowLongPtrW(p.hwnd, GWLP_WNDPROC);
-      t_in_sending = 1; r = wproc ? CallWindowProcW(wproc, p.hwnd, p.message, p.wParam, p.lParam) : 0; t_in_sending = 0; m->message = WM_NULL;
-      if (p.message != WM_POINTERUPDATE_ && InterlockedIncrement(&n) <= 6) { void *wp = (void *)GetWindowLongPtrW(p.hwnd, GWLP_WNDPROC); HMODULE hm = NULL; WCHAR mn[MAX_PATH] = L"?";
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)wp, &hm); if (hm) GetModuleFileNameW(hm, mn, MAX_PATH);
-        slog("[input] sent 0x%x -> %Id; window proc %p in %ls", p.message, r, wp, mn); } }
+    if (!in_is_client_mouse(m)) {
+      static volatile LONG nn;
+      if (InterlockedIncrement(&nn) <= 10) slog("[input] mouse 0x%x kept native for non-client area", m->message);
+    } else {
+      in_translate(&p);
+      if (p.message != m->message && IsWindow(p.hwnd)) { LRESULT r; static volatile LONG n;
+        /* call the window procedure chain directly: Win7's SendMessage goes through win32k, which does not deliver the Win8 message numbers intact */
+        WNDPROC wproc = (WNDPROC)GetWindowLongPtrW(p.hwnd, GWLP_WNDPROC);
+        t_in_sending = 1; r = wproc ? CallWindowProcW(wproc, p.hwnd, p.message, p.wParam, p.lParam) : 0; t_in_sending = 0; m->message = WM_NULL;
+        if (p.message != WM_POINTERUPDATE_ && InterlockedIncrement(&n) <= 6) { void *wp = (void *)GetWindowLongPtrW(p.hwnd, GWLP_WNDPROC); HMODULE hm = NULL; WCHAR mn[MAX_PATH] = L"?";
+          GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)wp, &hm); if (hm) GetModuleFileNameW(hm, mn, MAX_PATH);
+          slog("[input] sent 0x%x -> %Id; window proc %p in %ls", p.message, r, wp, mn); } }
+    }
   }
   return CallNextHookEx(NULL, code, wp, lp);
 }

@@ -31,6 +31,52 @@ static const GUID U_IID_IInspectable = {0xAF86E2E0, 0xB12D, 0x4C6A, {0x9C, 0x5A,
 static const GUID U_IID_IAgile = {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
 static const GUID U_IID_IUri = {0xA39EE748, 0x6A27, 0x4817, {0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90}};
 
+/* XAML itself imports urlmon's CreateUri directly (CWinUriImpl::Create), unlike the Windows.Foundation.Uri wrapper below.
+   On Win7/VxKex an ms-appx URI can come back as S_OK with no IUri; Xaml then stores NULL and dereferences it while loading
+   WinUI theme resources.  Log and turn that impossible success into a failure the caller can handle. */
+__declspec(dllexport) HRESULT WINAPI CreateUri(LPCWSTR uri, DWORD flags, DWORD_PTR reserved, IUri **out) {
+  typedef HRESULT (WINAPI *PCreateUri)(LPCWSTR, DWORD, DWORD_PTR, IUri **);
+  static PCreateUri real;
+  HRESULT hr;
+  if (!real) { HMODULE m = LoadLibraryA("urlmon.dll"); real = m ? (PCreateUri)GetProcAddress(m, "CreateUri") : NULL; }
+  if (!real) return E_NOTIMPL;
+  if (out) *out = NULL;
+  hr = real(uri, flags, reserved, out);
+  slog("[uri] raw CreateUri('%ls', flags=0x%lx) -> 0x%08lX obj=%p", uri ? uri : L"", (unsigned long)flags, (unsigned long)hr, out ? *out : NULL);
+  if (SUCCEEDED(hr) && (!out || !*out)) return E_FAIL;
+  return hr;
+}
+
+/* Windows.UI.Xaml's CWinUriImpl::Combine imports this undocumented iertutil export on Win10.
+   Its IE11+ signature, recovered from the Windows.UI.Xaml PDB, is:
+     HRESULT (IUri *base, IUri *relative, DWORD combine_flags, IUri **out,
+              ULONGLONG reserved, IInternetProtocolInfo *protocol, int mode, DWORD flags)
+   Win7 has the public CoInternetCombineUrlEx equivalent.  Use the relative IUri's
+   raw text so XAML still receives a real IUri with the same semantics. */
+__declspec(dllexport) HRESULT __cdecl PrivateCoInternetCombineIUri(
+  IUri *base, IUri *rel, DWORD flags, IUri **out, ULONGLONG reserved,
+  void *protocol, int mode, DWORD flags2)
+{
+  typedef HRESULT (WINAPI *F)(IUri *, LPCWSTR, DWORD, IUri **, DWORD_PTR);
+  static F combine;
+  BSTR raw = NULL;
+  HRESULT hr;
+  (void)reserved; (void)protocol; (void)mode; (void)flags2;
+  if (!out) return E_POINTER;
+  *out = NULL;
+  if (!base || !rel) return E_INVALIDARG;
+  if (!combine) combine = (F)GetProcAddress(LoadLibraryA("urlmon.dll"), "CoInternetCombineUrlEx");
+  if (!combine) return E_NOTIMPL;
+  hr = IURI_GETRAW(rel, &raw);
+  if (SUCCEEDED(hr)) {
+    hr = combine(base, raw ? raw : L"", flags, out, 0);
+    SysFreeString(raw);
+  }
+  slog("[uri] PrivateCoInternetCombineIUri(flags=0x%lx) -> 0x%08lX obj=%p",
+       (unsigned long)flags, (unsigned long)hr, out ? *out : NULL);
+  return hr;
+}
+
 typedef struct { const void *vt_uri, *vt_canon, *vt_str; LONG ref; IUri *u; WCHAR *raw; } UriObj;
 #define URI_OF(i, f) ((UriObj *)((BYTE *)(i) - offsetof(UriObj, f)))
 static HRESULT uri_hs(const WCHAR *s, UINT32 n, void **out) { if (!out) return E_POINTER; *out = NULL; if (!hs_init()) return E_FAIL;
@@ -45,11 +91,13 @@ static HRESULT uri_new(IUri *u, const WCHAR *raw, void **out);
 /* IUnknown / IInspectable shared by the three faces */
 static HRESULT uri_qi_(UriObj *o, REFIID iid, void **out)
 {
+  char g[48];
   if (!out) return E_POINTER; *out = NULL;
   if (!memcmp(iid, &U_IID_Uri, 16) || !memcmp(iid, &U_IID_IUnknown, 16) || !memcmp(iid, &U_IID_IInspectable, 16) || !memcmp(iid, &U_IID_IAgile, 16)) *out = &o->vt_uri;
   else if (!memcmp(iid, &U_IID_UriCanon, 16)) *out = &o->vt_canon;
   else if (!memcmp(iid, &U_IID_Stringable, 16)) *out = &o->vt_str;
-  else return E_NOINTERFACE;
+  else { guid_str(iid, g); slog("[uri] object QI %s -> E_NOINTERFACE", g); return E_NOINTERFACE; }
+  guid_str(iid, g); slog("[uri] object QI %s -> %p", g, *out);
   InterlockedIncrement(&o->ref); return S_OK;
 }
 static ULONG uri_rl_(UriObj *o) { LONG r = InterlockedDecrement(&o->ref); if (!r) { IURI_RELEASE(o->u); free(o->raw); free(o); } return r; }
@@ -113,11 +161,13 @@ static HRESULT uri_parse(const WCHAR *s, IUri **u)
 static const void *uri_f_obj[3];
 static HRESULT WINAPI wfuuf_qi(void *t, REFIID iid, void **o)
 {
+  char g[48];
   (void)t; if (!o) return E_POINTER; *o = NULL;
   if (!memcmp(iid, &U_IID_IUnknown, 16) || !memcmp(iid, &U_IID_IInspectable, 16) || !memcmp(iid, &U_IID_IAgile, 16) || !memcmp(iid, &U_IID_ActFactory, 16)) *o = &uri_f_obj[0];
   else if (!memcmp(iid, &U_IID_UriFactory, 16)) *o = &uri_f_obj[1];
   else if (!memcmp(iid, &U_IID_UriEscape, 16)) *o = &uri_f_obj[2];
-  else return E_NOINTERFACE;
+  else { guid_str(iid, g); slog("[uri] factory QI %s -> E_NOINTERFACE", g); return E_NOINTERFACE; }
+  guid_str(iid, g); slog("[uri] factory QI %s -> %p", g, *o);
   return S_OK;
 }
 static ULONG WINAPI wfuuf_ar(void *t) { (void)t; return 2; }
@@ -127,10 +177,13 @@ static HRESULT WINAPI wfuuf_create(void *t, void *hs, void **o)
 { IUri *u = NULL; const WCHAR *s = hs ? p_raw(hs, NULL) : L""; HRESULT hr; (void)t; if (!o) return E_POINTER; *o = NULL;
   if (FAILED(hr = uri_parse(s, &u))) { slog("[uri] Uri('%ls') -> 0x%08lX", s, (unsigned long)hr); return hr; }
   hr = uri_new(u, s, o); IURI_RELEASE(u);
+  slog("[uri] Uri('%ls') -> 0x%08lX obj=%p", s, (unsigned long)hr, *o);
   return hr; }
 static HRESULT WINAPI wfuuf_create_rel(void *t, void *base, void *rel, void **o)
 { IUri *u = NULL; HRESULT hr; (void)t; if (!o) return E_POINTER; *o = NULL;
-  if (FAILED(hr = uri_parse(base ? p_raw(base, NULL) : L"", &u))) return hr; hr = uri_combine(u, rel ? p_raw(rel, NULL) : L"", o); IURI_RELEASE(u); return hr; }
+  if (FAILED(hr = uri_parse(base ? p_raw(base, NULL) : L"", &u))) return hr; hr = uri_combine(u, rel ? p_raw(rel, NULL) : L"", o); IURI_RELEASE(u);
+  slog("[uri] CreateWithRelativeUri('%ls', '%ls') -> 0x%08lX obj=%p", base ? p_raw(base, NULL) : L"", rel ? p_raw(rel, NULL) : L"", (unsigned long)hr, *o);
+  return hr; }
 static HRESULT WINAPI wfuuf_unescape(void *t, void *hs, void **o)
 { const WCHAR *s = hs ? p_raw(hs, NULL) : L""; WCHAR *b; DWORD n = (DWORD)wcslen(s) + 1; HRESULT hr; (void)t;
   typedef HRESULT (WINAPI *PUNESC)(LPWSTR, LPWSTR, DWORD *, DWORD); static PUNESC unesc;

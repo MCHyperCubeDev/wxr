@@ -39,6 +39,8 @@ LoadLibraryW = WxrLoadLibraryW
 SetLayeredWindowAttributes = WxrSetLayeredWindowAttributes
 WxrUnimpl
     CreateUri = WxrCreateUri
+    PrivateCoInternetCombineIUri
+    GetStringValueForManifestField = WxrGetStringValueForManifestField
     GetDoubleClickTime = WxrGetDoubleClickTime
 FindResourceExW = WxrFindResourceExW
 FindResourceW = WxrFindResourceW

@@ -31,7 +31,7 @@ New-Dirs $out
 
 if ($Targets -contains 'layer') {
   New-Dirs "$out\sysdll"
-  Run (@('-shared','-O2','-w') + $RetailFlags + @('-o',"$out\sysdll\wxrsys.dll","$src\layer\wxrsys.c","$src\layer\wxrsys.def",'-lkernel32','-lole32','-loleaut32','-lgdi32','-luser32','-lcomctl32'))
+  Run (@('-shared','-O2','-w') + $RetailFlags + @('-o',"$out\sysdll\wxrsys.dll","$src\layer\wxrsys.c","$src\layer\wxrsys.def",'-lkernel32','-lole32','-loleaut32','-lgdi32','-luser32','-lcomctl32','-luuid'))
 }
 if ($Targets -contains 'launcher') {
   Run @('-O2','-static','-w','-o',"$out\wxrrun.exe","$src\launcher\wxrrun.c")

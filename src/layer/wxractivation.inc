@@ -108,6 +108,12 @@ __declspec(dllexport) HMODULE WINAPI LoadLibraryExW(LPCWSTR n, HANDLE file, DWOR
     for (i = 0; i < g_ndll; i++) if (!lstrcmpiW(g_dllname[i], n)) { m = f(g_dllpath[i], file, fl & ~0x1F00u); { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 6) slog("[ldr] LoadLibraryExW(%ls) -> %ls %p", n, g_dllpath[i], (void *)m); } if (m) return m; break; } }
   if ((m = wxr_plain_loadw(n, file, fl)) != NULL) return m;
   m = f(n, file, fl);
+  /* A dynamic lookup of an absent API contract gets the same wxrsys stand-in as a static/delayed import and as GetModuleHandleW.
+     .NET Native/CsWinRT use this for api-ms-win-core-com-l1-1-0.dll before resolving CoIncrementMTAUsage. */
+  if (!m && n && !file && !(fl & 0x6A) && !wcschr(n, L'\\') && !wcschr(n, L'/') &&
+      (!_wcsnicmp(n, L"api-ms-", 7) || !_wcsnicmp(n, L"ext-ms-", 7))) {
+    static volatile LONG nl; if (InterlockedIncrement(&nl) <= 20) slog("[ldr] LoadLibraryExW(%ls) failed; using wxrsys contract stand-in", n);
+    SetLastError(ERROR_SUCCESS); return g_self; }
   /* data-file loads of an image DLL's own name (XAML reads its error strings from LoadLibraryExW("windows.ui.xaml.dll", AS_DATAFILE)):
      Win7 has no such file in System32, so hand out the image's en-US\<name>.mui, which carries the string tables */
   if (!m && n && (fl & 0x62) && !wcschr(n, L'\\')) { WCHAR p[MAX_PATH]; int h = 0; alock(1); act_init(); alock(0);

@@ -192,5 +192,5 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING id, void **factory)
 /* CompositionCapabilities: effects UNSUPPORTED so XAML takes its plain-brush paths */
 HRESULT STDMETHODCALLTYPE CI_(ICompositionCapabilitiesStatics, GetForCurrentView)(W(ICompositionCapabilitiesStatics) *This, W(ICompositionCapabilities) **r)
 { CObj *o; HRESULT hr; (void)This; if (!r) return E_POINTER; o = comp_new(CLS_CompositionCapabilities, g_last_comp); if (!o) return E_OUTOFMEMORY; hr = comp_qi(o, &IID_(ICompositionCapabilities), (void **)r); comp_release(o); return hr; }
-HRESULT STDMETHODCALLTYPE CI_(ICompositionCapabilities, AreEffectsSupported)(W(ICompositionCapabilities) *This, boolean *r) { (void)This; *r = 0; return S_OK; }
-HRESULT STDMETHODCALLTYPE CI_(ICompositionCapabilities, AreEffectsFast)(W(ICompositionCapabilities) *This, boolean *r) { (void)This; *r = 0; return S_OK; }
+HRESULT STDMETHODCALLTYPE CI_(ICompositionCapabilities, AreEffectsSupported)(W(ICompositionCapabilities) *This, boolean *r) { (void)This; if (!r) return E_POINTER; *r = 0; return S_OK; }
+HRESULT STDMETHODCALLTYPE CI_(ICompositionCapabilities, AreEffectsFast)(W(ICompositionCapabilities) *This, boolean *r) { (void)This; if (!r) return E_POINTER; *r = 0; return S_OK; }

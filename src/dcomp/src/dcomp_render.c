@@ -164,15 +164,22 @@ static ID2D1Brush *make_brush(DTarget *t, CObj *b, float x, float y, float w, fl
         n = sc->n > 32 ? 32 : sc->n; for (i = 0; i < n; i++) sorted[i] = sc->s[i]; qsort(sorted, n, sizeof(Stop *), stop_cmp);
         for (i = 0; i < n; i++) { gs[i].position = sorted[i]->offset; gs[i].color = to_color(sorted[i]->color, opacity); }
         if (FAILED(rt->lpVtbl->Base.CreateGradientStopCollection((ID2D1RenderTarget *)rt, gs, n, D2D1_GAMMA_2_2, g->extend == 1 ? D2D1_EXTEND_MODE_WRAP : g->extend == 2 ? D2D1_EXTEND_MODE_MIRROR : D2D1_EXTEND_MODE_CLAMP, &coll))) return NULL;
-        if (g->mapping == 1) { lp.startPoint.x = g->start.X; lp.startPoint.y = g->start.Y; lp.endPoint.x = g->end.X; lp.endPoint.y = g->end.Y; }     /* Absolute */
+        if (g->mapping == Windows_UI_Composition_CompositionMappingMode_Absolute) { lp.startPoint.x = g->start.X; lp.startPoint.y = g->start.Y; lp.endPoint.x = g->end.X; lp.endPoint.y = g->end.Y; }
         else { lp.startPoint.x = x + g->start.X * w; lp.startPoint.y = y + g->start.Y * h; lp.endPoint.x = x + g->end.X * w; lp.endPoint.y = y + g->end.Y * h; } /* Relative */
-        bp.opacity = 1.0f; bp.transform._11 = 1; bp.transform._12 = 0; bp.transform._21 = 0; bp.transform._22 = 1; bp.transform._31 = 0; bp.transform._32 = 0;
+        Mat transform = {g->tm.M11, g->tm.M12, g->tm.M21, g->tm.M22, g->tm.M31, g->tm.M32};
+        transform = mat_mul(transform, mat_translate(-g->center.X, -g->center.Y));
+        transform = mat_mul(transform, mat_scale(g->scale.X, g->scale.Y));
+        if (g->rotation) transform = mat_mul(transform, mat_rotate(g->rotation));
+        transform = mat_mul(transform, mat_translate(g->center.X + g->offset.X - g->anchor.X * w,
+                                                       g->center.Y + g->offset.Y - g->anchor.Y * h));
+        bp.opacity = 1.0f; bp.transform = to_d2d(transform);
         if (SUCCEEDED(DCB_CreateLinearGradientBrush(rt, &lp, &bp, coll, &lb))) *tmp = 1;
         ID2D1GradientStopCollection_Release(coll); return (ID2D1Brush *)lb;
     }
     if (b->cls == CLS_CompositionSurfaceBrush) { void *r = comp_surface_make_brush(rt, (SBrush *)b, x, y, w, h, opacity); if (r) *tmp = 1; return (ID2D1Brush *)r; }
-    {   Col k;   /* effect brushes (acrylic): their colour layers as one solid colour, no blur (comp_effect.c) */
-        if (b->cls == CLS_CompositionEffectBrush && comp_effect_brush_color(b, &k)) { D2D1_COLOR_F c = to_color(k, opacity); ID2D1SolidColorBrush_SetColor(t->solid, &c); return (ID2D1Brush *)t->solid; } }
+    {   Col k;
+        if (b->cls == CLS_CompositionEffectBrush && comp_effect_brush_color(b, &k)) {
+            D2D1_COLOR_F c = to_color(k, opacity); ID2D1SolidColorBrush_SetColor(t->solid, &c); return (ID2D1Brush *)t->solid; } }
     { static LONG warned[CLS__COUNT]; if (!InterlockedExchange(&warned[b->cls], 1)) comp_log("render: brush class %s not drawn yet\n", g_cd[b->cls].sname); }
     return NULL;
 }
@@ -354,6 +361,7 @@ static void draw_brush_rect_(DTarget *t, CObj *b, float w, float h, float opacit
 }
 static void fill_sprite(DTarget *t, Sprite *s, float w, float h, float opacity) { draw_brush_rect(t, s->brush, w, h, opacity); }
 
+#include "path_ops.h"
 /* ---- geometry (in the geometry's own space) ---- */
 static ID2D1Geometry *geo_create(CObj *g)
 {
@@ -377,8 +385,6 @@ static ID2D1Geometry *geo_create(CObj *g)
     case CLS_CompositionPathGeometry: { PathGeo *x = (PathGeo *)g; if (x->path && ((CPath *)x->path)->geo) { r = (ID2D1Geometry *)((CPath *)x->path)->geo; ID2D1Geometry_AddRef(r); } break; }
     default: break;
     }
-    if (g->cls != CLS_CompositionPathGeometry && r && (((Geometry *)g)->trimStart != 0.0f || ((Geometry *)g)->trimEnd != 1.0f || ((Geometry *)g)->trimOffset != 0.0f)) {
-        static LONG warned; if (!InterlockedExchange(&warned, 1)) comp_log("render: geometry Trim* ignored (not implemented)\n"); }
     return r;
 }
 static D2D1_MATRIX_3X2_F id_matrix(void) { D2D1_MATRIX_3X2_F m; m._11 = 1; m._12 = 0; m._21 = 0; m._22 = 1; m._31 = 0; m._32 = 0; return m; }
@@ -401,12 +407,20 @@ static void draw_shape(DTarget *t, CObj *sh, Mat pm, float opacity)
     if (sh->cls == CLS_CompositionSpriteShape) {
         SpriteShape *s = (SpriteShape *)sh; ID2D1Geometry *g; D2D1_RECT_F bb; int tmp; ID2D1Brush *b;
         if (!s->geometry) return;
-        { Geometry *gg = (Geometry *)s->geometry; if (fabsf(gg->trimEnd - gg->trimStart) < 1e-5f) return; }   /* trimmed to nothing (partial trims are drawn whole) */
+        { Geometry *gg = (Geometry *)s->geometry; if (fabsf(gg->trimEnd - gg->trimStart) < 1e-5f) return; }
         g = geo_create(s->geometry); if (!g) return;
         g_pf.shapes++;
         DCB_SetTransform(rt, &wm);
         DCB_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (FAILED(ID2D1Geometry_GetBounds(g, NULL, &bb))) { bb.left = bb.top = 0; bb.right = bb.bottom = 1; }
+        Geometry *geometry = (Geometry *)s->geometry;
+        float span = geometry->trimEnd - geometry->trimStart;
+        if (fabsf(span) < 1.0f) {
+            ID2D1PathGeometry *portion = path_trim(get_factory(),g,geometry->trimStart+geometry->trimOffset,
+                                                   span < 0 ? span+1 : span);
+            ID2D1Geometry_Release(g); if (!portion) return;
+            g = (ID2D1Geometry *)portion;
+        }
         if (s->fill && (b = make_brush(t, s->fill, bb.left, bb.top, bb.right - bb.left, bb.bottom - bb.top, opacity, &tmp)) != NULL) {
             DCB_FillGeometry(rt, g, b, NULL); if (tmp) ID2D1Brush_Release(b); }
         if (s->stroke && s->thickness > 0.0f && (b = make_brush(t, s->stroke, bb.left, bb.top, bb.right - bb.left, bb.bottom - bb.top, opacity, &tmp)) != NULL) {
@@ -414,7 +428,9 @@ static void draw_shape(DTarget *t, CObj *sh, Mat pm, float opacity)
             sp.startCap = (D2D1_CAP_STYLE)s->startCap; sp.endCap = (D2D1_CAP_STYLE)s->endCap; sp.dashCap = (D2D1_CAP_STYLE)s->dashCap; sp.lineJoin = (D2D1_LINE_JOIN)s->lineJoin;
             sp.miterLimit = s->miter < 1.0f ? 1.0f : s->miter; sp.dashStyle = (da && da->n) ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID; sp.dashOffset = s->dashOffset;
             if (s->nonScaling) { Mat inv; (void)inv; w = s->thickness / sqrtf(fabsf(world.a * world.d - world.b * world.c) > 1e-12f ? fabsf(world.a * world.d - world.b * world.c) : 1.0f); }
-            if (f) ID2D1Factory_CreateStrokeStyle(f, &sp, (da && da->n) ? da->v : NULL, (da && da->n) ? da->n : 0, &ss);
+            const float *pattern = da && da->n ? da->v : NULL;
+            UINT32 count = pattern ? da->n : 0;
+            if (f) ID2D1Factory_CreateStrokeStyle(f, &sp, pattern, count, &ss);
             DCB_DrawGeometry(rt, g, b, w, ss); if (ss) ID2D1StrokeStyle_Release(ss); if (tmp) ID2D1Brush_Release(b);
         }
         ID2D1Geometry_Release(g);
@@ -722,7 +738,7 @@ static void target_render(DTarget *t)
     { static DWORD first, at; static LONG snapped; char b[16];
       if (k == 1) { first = GetTickCount(); at = GetEnvironmentVariableA("WXR_DCOMP_SNAP_AT", b, sizeof b) ? (DWORD)atoi(b) : 8000; }   /* ms after the first frame */
       { extern volatile LONG g_dc_lifted_drawn;   /* WinUI 3: dump once the lifted compositor's surface has been drawn (dcomp_surface.c) */
-        if (k >= 3 && (GetTickCount() - first >= at || g_dc_lifted_drawn) && t->w >= 400 && !InterlockedExchange(&snapped, 1)) k = 60; else if (k == 60) k = 61; } }   /* not the small caption targets */
+        if (k >= 3 && ((at && GetTickCount() - first >= at) || (!at && g_dc_lifted_drawn)) && t->w >= 400 && !InterlockedExchange(&snapped, 1)) k = 60; else if (k == 60) k = 61; } }   /* not the small caption targets */
     if (k == 60) { WCHAR p[MAX_PATH]; if (GetEnvironmentVariableW(L"WXR_DCOMP_SNAP", p, MAX_PATH)) comp_log("snapshot -> 0x%08lX\n", (unsigned long)dc_snapshot_png(t->hwnd, p));
         if (t->root && GetEnvironmentVariableW(L"WXR_DCOMP_TREE", p, MAX_PATH)) { FILE *f = _wfopen(p, L"w"); if (f) { int i, n = 0; tree_dump(f, t->root, 0);
             /* orphans: visuals with children but no parent, other than the root (a subtree built but never attached, or attached through

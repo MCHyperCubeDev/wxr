@@ -1,10 +1,114 @@
 /* wxrwin8.inc - small Win8+ APIs, user32/uxtheme bits, RoGetAgileReference, WinRT strings and errors. Included by wxrsys.c. */
 /* ---- misc Win8+ APIs reached by the app/XAML path ---- */
 __declspec(dllexport) HRESULT WINAPI GetScaleFactorForWindow(HWND h, int *out) {
-  static const int ok[] = {100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500}; int dpi = 96, pct, i, best = 100; HDC dc;
-  (void)h; if (!out) return E_POINTER; dc = GetDC(NULL); if (dc) { dpi = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL, dc); }
-  pct = dpi * 100 / 96; for (i = 0; i < 16; i++) if (abs(ok[i] - pct) < abs(best - pct)) best = ok[i];
-  *out = best; return S_OK; }
+  int scale; static volatile LONG nlog;
+  if (!out) return E_POINTER;
+  scale = (int)wxr_system_scale_factor(); *out = scale;
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetScaleFactorForWindow(%p) -> %d%%", (void *)h, scale);
+  return S_OK; }
+/* shcore private scaling helper used by XAML. Physical coordinates scale by the position scale,
+   while width/height use the size scale. MulDiv already performs the same nearest-integer
+   calculation that the original's floor(MulDiv(...) + 0.5) sequence produces for an integer. */
+__declspec(dllexport) int WINAPI RelativeRectFromPhysicalRectWithScales(
+    int position_scale, int size_scale, const RECT *physical, RECT *relative) {
+  int left, top, right, bottom; static volatile LONG nlog;
+  if (!physical || !relative || position_scale <= 0 || size_scale <= 0) return E_INVALIDARG;
+  left = MulDiv(physical->left, 100, position_scale);
+  top = MulDiv(physical->top, 100, position_scale);
+  right = left + MulDiv(physical->right - physical->left, 100, size_scale);
+  bottom = top + MulDiv(physical->bottom - physical->top, 100, size_scale);
+  relative->left = left; relative->top = top; relative->right = right; relative->bottom = bottom;
+  if (InterlockedIncrement(&nlog) <= 8)
+    slog("[dpi] RelativeRect physical=(%ld,%ld,%ld,%ld) posScale=%d sizeScale=%d -> (%ld,%ld,%ld,%ld)",
+         physical->left, physical->top, physical->right, physical->bottom,
+         position_scale, size_scale, relative->left, relative->top, relative->right, relative->bottom);
+  return relative->bottom;
+}
+__declspec(dllexport) int WINAPI PhysicalRectFromRelativeRectWithScales(
+    int position_scale, int size_scale, const RECT *relative, RECT *physical) {
+  int left, top, right, bottom; static volatile LONG nlog;
+  if (!relative || !physical || position_scale <= 0 || size_scale <= 0) return E_INVALIDARG;
+  left = MulDiv(relative->left, position_scale, 100);
+  top = MulDiv(relative->top, position_scale, 100);
+  right = left + MulDiv(relative->right - relative->left, size_scale, 100);
+  bottom = top + MulDiv(relative->bottom - relative->top, size_scale, 100);
+  physical->left = left; physical->top = top; physical->right = right; physical->bottom = bottom;
+  if (InterlockedIncrement(&nlog) <= 8)
+    slog("[dpi] PhysicalRect relative=(%ld,%ld,%ld,%ld) posScale=%d sizeScale=%d -> (%ld,%ld,%ld,%ld)",
+         relative->left, relative->top, relative->right, relative->bottom,
+         position_scale, size_scale, physical->left, physical->top, physical->right, physical->bottom);
+  return physical->bottom;
+}
+/* user32's private DPI contract: shcore!GetDpiForMonitor calls this as a BOOL and only converts a successful
+   result to an HRESULT. Returning S_OK (zero) here made every caller treat a valid query as a failure. */
+__declspec(dllexport) BOOL WINAPI GetDpiForMonitorInternal(HMONITOR monitor, UINT dpi_type, UINT *dpi_x, UINT *dpi_y) {
+  UINT dpi; static volatile LONG nlog; (void)monitor;
+  if (dpi_type > 2) { SetLastError(ERROR_BAD_ARGUMENTS); return FALSE; }
+  if (!dpi_x || !dpi_y) { SetLastError(ERROR_INVALID_ADDRESS); return FALSE; }
+  dpi = wxr_system_dpi(); *dpi_x = *dpi_y = dpi;
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetDpiForMonitorInternal(type %u) -> %ux%u", dpi_type, dpi, dpi);
+  return TRUE;
+}
+/* user32's private process/context DPI contract. A Win7 process can only be system-DPI-aware,
+   but its callers (notably shcore!GetProcessDpiAwareness) still need a successful answer.
+   Zero thunks make XAML treat the already-aware window as unaware and apply the scale twice. */
+__declspec(dllexport) BOOL WINAPI GetProcessDpiAwarenessInternal(HANDLE process, int *awareness) {
+  DWORD current = GetCurrentProcessId(), target; static volatile LONG nlog;
+  if (!awareness) { SetLastError(ERROR_INVALID_ADDRESS); return FALSE; }
+  target = process && process != GetCurrentProcess() ? GetProcessId(process) : current;
+  if (process && process != GetCurrentProcess() && !target) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+  *awareness = target == current && IsProcessDPIAware() ? 1 : 0; /* PROCESS_SYSTEM_DPI_AWARE */
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetProcessDpiAwarenessInternal(pid %lu) -> %d", target, *awareness);
+  return TRUE;
+}
+__declspec(dllexport) BOOL WINAPI SetProcessDpiAwarenessInternal(int awareness) {
+  static volatile LONG nlog;
+  if (awareness < 0 || awareness > 2) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+  if (awareness == 1 && !IsProcessDPIAware() && !SetProcessDPIAware()) return FALSE;
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] SetProcessDpiAwarenessInternal(%d) -> TRUE", awareness);
+  return awareness <= 1;
+}
+#define WXR_DPI_CONTEXT_UNAWARE       ((HANDLE)(LONG_PTR)-1)
+#define WXR_DPI_CONTEXT_SYSTEM_AWARE  ((HANDLE)(LONG_PTR)-2)
+#define WXR_DPI_CONTEXT_PER_MONITOR   ((HANDLE)(LONG_PTR)-3)
+#define WXR_DPI_CONTEXT_PER_MONITOR2  ((HANDLE)(LONG_PTR)-4)
+__declspec(dllexport) HANDLE WINAPI GetWindowDpiAwarenessContext(HWND h) {
+  DWORD pid = 0; static volatile LONG nlog;
+  if (h) GetWindowThreadProcessId(h, &pid);
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetWindowDpiAwarenessContext(%p, pid=%lu) -> SYSTEM_AWARE", (void *)h, pid);
+  return WXR_DPI_CONTEXT_SYSTEM_AWARE;
+}
+__declspec(dllexport) BOOL WINAPI AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b) {
+  return a == b;
+}
+__declspec(dllexport) int WINAPI GetAwarenessFromDpiAwarenessContext(HANDLE context) {
+  if (context == WXR_DPI_CONTEXT_UNAWARE) return 0;
+  if (context == WXR_DPI_CONTEXT_SYSTEM_AWARE) return 1;
+  if (context == WXR_DPI_CONTEXT_PER_MONITOR || context == WXR_DPI_CONTEXT_PER_MONITOR2) return 2;
+  SetLastError(ERROR_INVALID_PARAMETER);
+  return -1;
+}
+/* shcore private scaling ordinals 247/248. Both take (HWND, DEVICE_SCALE_FACTOR *); with no per-app or
+   per-monitor override on Win7, the override and system values are the same session value. */
+__declspec(dllexport) HRESULT WINAPI GetSystemScaleFactorForWindow(HWND h, UINT *out) {
+  UINT scale = wxr_system_scale_factor(); static volatile LONG nlog; (void)h;
+  if (!out) return E_POINTER; *out = scale;
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetSystemScaleFactorForWindow(%p) -> %u%%", (void *)h, scale);
+  return S_OK;
+}
+__declspec(dllexport) HRESULT WINAPI GetOverrideScaleFactorForWindow(HWND h, UINT *out) {
+  UINT scale = wxr_system_scale_factor(); static volatile LONG nlog; (void)h;
+  if (!out) return E_POINTER; *out = scale;
+  if (InterlockedIncrement(&nlog) <= 8) slog("[dpi] GetOverrideScaleFactorForWindow(%p) -> %u%%", (void *)h, scale);
+  return S_OK;
+}
+/* Set this before the host creates the first HWND. Otherwise Win7 bitmap-stretches the XAML window by 150%. */
+static void wxr_configure_dpi_awareness(void) {
+  BOOL before = IsProcessDPIAware(), ok = before;
+  if (!before) ok = SetProcessDPIAware();
+  slog("[dpi] process aware before=%d set=%d after=%d system dpi=%u scale=%u%%",
+       before, ok, IsProcessDPIAware(), wxr_system_dpi(), wxr_system_scale_factor());
+}
 __declspec(dllexport) HRESULT WINAPI WxrCreateUri(const WCHAR *uri, DWORD flags, DWORD_PTR res, void **out) {
   typedef HRESULT (WINAPI *F)(const WCHAR *, DWORD, DWORD_PTR, void **); static F f;
   HRESULT hr; static volatile LONG nlog;
@@ -41,9 +145,26 @@ __declspec(dllexport) void WINAPI RoFailFastWithErrorContextInternal2(HRESULT hr
 /* ---- user32 / uxtheme / imm32 bits that exist on Win10 only (via ext-ms-win-* contracts) ---- */
 __declspec(dllexport) UINT WINAPI WxrGetDoubleClickTime(void) {
   typedef UINT (WINAPI *F)(void); static F f; if (!f) f = (F)GetProcAddress(GetModuleHandleA("user32.dll"), "GetDoubleClickTime"); return f ? f() : 500; }
-__declspec(dllexport) HRESULT WINAPI GetUserColorPreference(DWORD *pref, BOOL reload) { (void)reload; if (!pref) return E_POINTER; pref[0] = 0x00D77800; pref[1] = 0x00D77800; return S_OK; }
+__declspec(dllexport) HRESULT WINAPI GetUserColorPreference(DWORD *pref, BOOL reload) {
+  DWORD glass, size = sizeof glass; COLORREF accent = GetSysColor(COLOR_HIGHLIGHT);
+  HIGHCONTRASTW contrast = {sizeof contrast}; (void)reload;
+  if (!pref) return E_POINTER;
+  if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) && !(contrast.dwFlags & HCF_HIGHCONTRASTON)
+      && RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"ColorizationColor", RRF_RT_REG_DWORD, NULL, &glass, &size) == ERROR_SUCCESS)
+    accent = RGB((glass >> 16) & 255, (glass >> 8) & 255, glass & 255);
+  pref[0] = pref[1] = accent; return S_OK;
+}
 __declspec(dllexport) DWORD WINAPI GetColorFromPreference(const DWORD *pref, DWORD type, BOOL b, DWORD mode) {
-  (void)type; (void)b; (void)mode; return 0xFF000000u | (pref ? (pref[1] & 0xFFFFFF) : 0xD77800); }
+  DWORD preference[2], result = 0xFF000000u; (void)b; (void)mode;
+  if (!pref) { GetUserColorPreference(preference, FALSE); pref = preference; }
+  int shade = type >= 1 && type <= 7 ? (int)type - 4 : 0;
+  for (int shift = 0; shift < 24; shift += 8) {
+    int channel = (pref[1] >> shift) & 255;
+    channel += shade < 0 ? channel * shade / 6 : (255-channel) * shade / 6;
+    result |= (DWORD)channel << shift;
+  }
+  return result;
+}
 __declspec(dllexport) BOOL WINAPI ImmDisableLegacyIME(void) { return TRUE; }
 /* RtlGetAppContainerNamedObjectPath(token, sid, relative, UNICODE_STRING *out): AppContainer object namespace does not exist on Win7;
    named objects the app creates go to the session's BaseNamedObjects instead (same visibility inside the process family). */
