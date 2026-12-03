@@ -39,7 +39,7 @@ static BYTE *g_thk; static DWORD g_thk_used;                                  /*
 static volatile LONG g_wxr_nthunk, g_wxr_nbind;
 
 /* the forced list: wxrsys's version wins over the host's for WXR modules */
-static const char *const g_wxr_forced[] = { "InternetSetOptionW", "HttpAddRequestHeadersA", "HttpAddRequestHeadersW", "CoCreateFreeThreadedMarshaler", "GetRestrictedErrorInfo", "AppPolicyGetWindowingModel", "PSLookupPropertyHandlerCLSIDAndPath", "PSLookupPropertyHandlerCLSID", "RoGetActivationFactory", "RoActivateInstance", "RegisterServiceCtrlHandlerExW", "SetServiceStatus", "StartServiceW",
+static const char *const g_wxr_forced[] = { "InternetSetOptionW", "HttpAddRequestHeadersA", "HttpAddRequestHeadersW", "CoCreateFreeThreadedMarshaler", "GetRestrictedErrorInfo", "AppPolicyGetWindowingModel", "PSLookupPropertyHandlerCLSIDAndPath", "PSLookupPropertyHandlerCLSID", "RoGetActivationFactory", "RoActivateInstance", "CreateUri", "PrivateCoInternetCombineIUri", "UpdateScalingInfoCache", "RegisterWindowMonitorChangeListener", "RegisterCurrentWindowChangeListener", "GetCurrentWindow", "UnregisterWindowMonitorChangeListener", "UnregisterCurrentWindowChangeListener", "GetDpiForMonitorInternal", "GetScaleFactorForWindow", "GetSystemScaleFactorForWindow", "GetOverrideScaleFactorForWindow", "RelativeRectFromPhysicalRectWithScales", "PhysicalRectFromRelativeRectWithScales", "GetScaleFactorForDevice", "RegisterServiceCtrlHandlerExW", "SetServiceStatus", "StartServiceW",
   "OpenSCManagerW", "OpenServiceW", "CloseServiceHandle", "QueryServiceStatus", "RaiseFailFastException", "NtAlpcCreatePort", "NtAlpcConnectPort", "CreateDXGIFactory1", "CreateDXGIFactory2", "PowerSettingRegisterNotification", "PowerSettingUnregisterNotification", "CreateWindowExW", "LoadLibraryW", "DwmSetWindowAttribute", "SetWindowCompositionAttribute", "SetLayeredWindowAttributes", "WaitForMultipleObjectsEx", "OpenProcess", "CoCreateInstance", "CoCreateInstanceFromApp", "CoGetClassObject", "RoRegisterActivationFactories", "RoRevokeActivationFactories", "RoGetAgileReference", "CreateFileW", "RtlSubscribeWnfStateChangeNotification", "RtlUnsubscribeWnfStateChangeNotification", "RtlUnsubscribeWnfNotificationWaitForCompletion", "NtUpdateWnfStateData", "RtlGetDeviceFamilyInfoEnum", "ApiSetQueryApiSetPresence", "ApiSetQueryApiSetPresenceEx", "GetProcessMitigationPolicy", "SetProcessMitigationPolicy", "SetProcessValidCallTargets", "CoMarshalInterface", "CoUnmarshalInterface", "CoGetMarshalSizeMax", "CoGetInterfaceAndReleaseStream", "CoMarshalInterThreadInterfaceInStream", "CoGetStandardMarshal", "CoGetStdMarshalEx", "SHManagedCreateStreamOnFile",
   "GetProcAddress", "LoadLibraryExW", "GetModuleHandleW", "NtQueryInformationToken", "GetTokenInformation", "D3D11CreateDevice", "D3DKMTOpenAdapterFromLuid", "D3DKMTQueryAdapterInfo", "RegGetValueW", "CreateWindowExW", "CreateFileMappingW", "OpenFileMappingW", "RegOpenKeyExW", "WindowsPreallocateStringBuffer", "WindowsPromoteStringBuffer", "WindowsDeleteStringBuffer", "EnumSystemGeoID", "GetLocaleInfoEx", "RoReportUnhandledError", "RoGetMatchingRestrictedErrorInfo", "RtlQueryWnfStateData",
   "GetPointerInfo", "GetPointerType", "GetPointerCursorId", "GetPointerFrameInfo", "GetPointerInfoHistory", "GetPointerFrameInfoHistory", "SkipPointerFrameMessages",
@@ -48,11 +48,17 @@ static const char *const g_wxr_forced[] = { "InternetSetOptionW", "HttpAddReques
   "GetStagedPackagePathByFullName", "GetStagedPackagePathByFullName2", "PackageFamilyNameFromFullName", "PackageIdFromFullName", "GetPackagePath",
   "FindPackagesByPackageFamily", "GetPackagesByPackageFamily", "GetCurrentPackageContext", "GetCurrentPackageApplicationContext", "GetCurrentPackageResourcesContext",
   "GetCurrentPackageApplicationResourcesContext", "GetCurrentPackageGlobalizationContext", "AppXGetOSMaxVersionTested",
+  "GetStringValueForManifestField",
+  "GetProcessDpiAwarenessInternal", "SetProcessDpiAwarenessInternal", "GetWindowDpiAwarenessContext",
+  "AreDpiAwarenessContextsEqual", "GetAwarenessFromDpiAwarenessContext",
   /* new with the loader: delay loads of WXR modules bind through our rules (the host's would load the original names) */
   "ResolveDelayLoadedAPI", "ResolveDelayLoadsFromDll", "LoadLibraryExA", 0 };
 static int wxr_forced(const char *n) { int i; for (i = 0; g_wxr_forced[i]; i++) if (g_wxr_forced[i][0] == n[0] && !strcmp(g_wxr_forced[i], n)) return 1; return 0; }
 /* Win10-only api sets whose host DLL is in the image (Win7 has no schema entry for them) */
 static const char *const g_wxr_apisib[][2] = { { "ext-ms-win-rometadata-dispenser-l1-1-0.dll", "rometadata.dll" }, { "api-ms-win-shell-namespace-l1-1-0.dll", "windows.storage.dll" },
+  /* the resource-manager apiset forwards to MrmCoreR's public export; leaving it as a logging thunk
+     turns a resource reference into an empty string and XAML then tries to construct Uri(''). */
+  { "ext-ms-win-mrmcorer-resmanager-l1-1-0.dll", "mrmcorer.dll" },
   /* search folder: SearchFolder.dll imports the winrt set (17 functions: scopes, result sets, IsMSSearchEnabled ...); with
      logging thunks returning 0 every indexer query came back empty (Media Player library pages showed no tracks) */
   { "api-ms-win-winrt-search-folder-l1-1-0.dll", "windows.storage.search.dll" }, { "ext-ms-win-search-folder-l1-1-0.dll", "searchfolder.dll" } };
@@ -419,20 +425,27 @@ static void wxr_window_decorate(HWND h) {
       ((ULONG (STDMETHODCALLTYPE *)(void *))(*(void ***)ps)[2])(ps); } }
   slog("[shell] window %p: \"%ls\", icon %ls, AUMID %ls", (void *)h, title, ico[0] ? ico : L"(none)", g_aumid); }
 
+#include "../common/wxr_mica.h"
 /* ---- splash screen: what Win10's shell shows from the manifest until the app's first frame ----
-   An owned popup exactly over the CoreWindow's client area (a child window would clip the app's first frames away) paints SplashColor and the SplashImage (centred, at its logical size: the image's
+   An owned popup exactly over the CoreWindow's client area (a child window would clip the app's first frames away) paints the Mica colour and the SplashImage (centred, at its logical size: the image's
    pixels / SplashScale%, times the screen scale). It goes away at the second frame dcomp presents after the app's activation returned
    (WxrFramePresented, called by dcomp after each Present), or after 20 s. */
 static HWND g_splash, g_splash_parent; static volatile LONG g_splash_ready, g_splash_frames;
-static void *g_splash_img; static UINT g_splash_iw, g_splash_ih; static int g_splash_scale = 100; static COLORREF g_splash_bg = RGB(0, 0x78, 0xD4);
+static void *g_splash_img; static UINT g_splash_iw, g_splash_ih; static int g_splash_scale = 100;
+static LONG g_splash_wallpaper_generation;
 typedef struct { UINT32 ver; void *cb; BOOL nobg, nocodecs; } WxrGdipIn_;
 static int (WINAPI *p_GdipCreateFromHDC)(HDC, void **); static int (WINAPI *p_GdipDrawImageRectI)(void *, void *, int, int, int, int);
 static int (WINAPI *p_GdipDeleteGraphics)(void *); static int (WINAPI *p_GdipSetInterpolationMode)(void *, int);
 static LRESULT CALLBACK wxr_splash_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   switch (m) {
+  case WM_SETTINGCHANGE: case WM_THEMECHANGED:
+    g_splash_wallpaper_generation++; InvalidateRect(h, NULL, FALSE); return 0;
   case WM_ERASEBKGND: return 1;
-  case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT rc; HBRUSH br = CreateSolidBrush(g_splash_bg); void *g = NULL;
-      GetClientRect(h, &rc); FillRect(dc, &rc, br); DeleteObject(br);
+  case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT rc; void *g = NULL;
+      DWORD rgb = wxr_mica_rgb(0xF9F9F9,g_splash_wallpaper_generation);
+      HBRUSH background = CreateSolidBrush(RGB((rgb >> 16) & 255,(rgb >> 8) & 255,rgb & 255));
+      GetClientRect(h, &rc); FillRect(dc, &rc, background ? background : GetSysColorBrush(COLOR_WINDOW));
+      if (background) DeleteObject(background);
       if (g_splash_img && p_GdipCreateFromHDC && !p_GdipCreateFromHDC(dc, &g) && g) {
         float s = (float)GetDeviceCaps(dc, LOGPIXELSX) / 96.0f; int w = (int)(g_splash_iw * 100.0f / g_splash_scale * s), hh = (int)(g_splash_ih * 100.0f / g_splash_scale * s);
         if (w > rc.right) { hh = hh * rc.right / w; w = rc.right; }   /* narrow windows (Calculator): shrink to fit, keep the aspect */
@@ -444,8 +457,8 @@ static LRESULT CALLBACK wxr_splash_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   case WM_DESTROY: if (g_splash == h) { g_splash = NULL; slog("[shell] splash screen removed"); } return 0; }
   return DefWindowProcW(h, m, wp, lp); }
 static void wxr_splash_resize(HWND parent) { RECT rc; POINT o = { 0, 0 };   /* follows the owner's client area (move, size); shown once the owner is */
-  if (g_splash && parent == g_splash_parent && GetClientRect(parent, &rc) && ClientToScreen(parent, &o))
-    SetWindowPos(g_splash, NULL, o.x, o.y, rc.right, rc.bottom, SWP_NOACTIVATE | SWP_NOZORDER | (IsWindowVisible(parent) && !IsIconic(parent) ? SWP_SHOWWINDOW : 0)); }
+  if (g_splash && parent == g_splash_parent && GetClientRect(parent, &rc) && ClientToScreen(parent, &o)) {
+    SetWindowPos(g_splash, NULL, o.x, o.y, rc.right, rc.bottom, SWP_NOACTIVATE | SWP_NOZORDER | (IsWindowVisible(parent) && !IsIconic(parent) ? SWP_SHOWWINDOW : 0)); } }
 static void wxr_splash_create(HWND parent) {
   WCHAR fn[400], ini[MAX_PATH], img[MAX_PATH] = L"", col[40] = L"", *c; WNDCLASSW wc; RECT rc;
   if (!g_wxr_on || !parent || g_splash) return;
@@ -455,7 +468,6 @@ static void wxr_splash_create(HWND parent) {
   GetPrivateProfileStringW(L"app", L"SplashImage", L"", img, MAX_PATH, ini); GetPrivateProfileStringW(L"app", L"SplashColor", L"", col, 40, ini);
   g_splash_scale = GetPrivateProfileIntW(L"app", L"SplashScale", 100, ini); if (g_splash_scale < 25) g_splash_scale = 100;
   if (!img[0] && !col[0]) return;
-  if (col[0] == L'#' && lstrlenW(col) >= 7) { unsigned v = (unsigned)wcstoul(col + 1, NULL, 16); if (lstrlenW(col) >= 9) v &= 0xFFFFFF; g_splash_bg = RGB((v >> 16) & 255, (v >> 8) & 255, v & 255); }
   if (img[0]) {   /* GDI+ (Win7's) decodes the PNG */
     HMODULE gp = LoadLibraryA("gdiplus.dll"); int (WINAPI *start)(ULONG_PTR *, const WxrGdipIn_ *, void *); int (WINAPI *load)(const WCHAR *, void **);
     int (WINAPI *gw)(void *, UINT *); int (WINAPI *gh)(void *, UINT *); ULONG_PTR tok; WxrGdipIn_ in = { 1, NULL, FALSE, FALSE };
@@ -483,6 +495,7 @@ static void wxr_start(HINSTANCE self) {
   WCHAR v[16], dev[MAX_PATH], drv[3], exe[MAX_PATH], *s; BYTE *eb = (BYTE *)GetModuleHandleW(NULL); IMAGE_NT_HEADERS64 *ent = wxr_nt(eb);
   if (!GetEnvironmentVariableW(L"WXR_LOADER", v, 16) || v[0] != L'1') return;
   g_wxr_self = self; InitializeCriticalSection(&g_wxr_cs); g_wxr_log = GetEnvironmentVariableA("WXR_LDRLOG", NULL, 0) != 0;
+  wxr_configure_dpi_awareness();
   GetModuleFileNameW(self, g_wxr_layer, MAX_PATH); if ((s = wcsrchr(g_wxr_layer, L'\\'))) *s = 0;
   if (!GetEnvironmentVariableW(L"WXR_ROOT", g_wxr_root, MAX_PATH)) { lstrcpyW(g_wxr_root, g_wxr_layer); if ((s = wcsrchr(g_wxr_root, L'\\'))) *s = 0; }
   _snwprintf(g_wxr_img, MAX_PATH, L"%ls\\Windows\\System32", g_wxr_root); _snwprintf(g_wxr_ovr, MAX_PATH, L"%ls\\Layer\\override", g_wxr_root);
@@ -560,6 +573,21 @@ static void *wxr_hook(BYTE *f, const BYTE *pro, int n, void *hook) {
    "Microsoft Store" title text was laid out 0 wide). 0 -> 32, Win10's caption height at 100 %. */
 typedef HRESULT (*PTBH_)(void *, double *);
 static PTBH_ g_tbh_real;
+static HRESULT (*g_tb_visible_real)(void *, unsigned char *);
+static BOOL wxr_titlebar_host_visible(void);
+static void wxr_titlebar_set_extended(BOOL extended);
+static HRESULT (*g_tb_extend_real)(void *, unsigned char);
+static HRESULT tb_extend_hook(void *self, unsigned char extended) {
+  HRESULT result = g_tb_extend_real(self, extended);
+  if (SUCCEEDED(result)) wxr_titlebar_set_extended(extended != 0);
+  return result;
+}
+static HRESULT tb_visible_hook(void *self, unsigned char *out) {
+  HRESULT result = g_tb_visible_real(self, out);
+  if (SUCCEEDED(result) && out && !((BYTE *)self)[0x7a] && !*out)
+    *out = wxr_titlebar_host_visible();
+  return result;
+}
 static HRESULT tb_height_hook(void *self, double *out) {
   HRESULT hr = g_tbh_real(self, out);
   if (SUCCEEDED(hr) && out && *out <= 0.0) *out = 32.0;
@@ -567,6 +595,9 @@ static HRESULT tb_height_hook(void *self, double *out) {
 static void wxr_fix_titlebar(WxrMod_ *r) {
   static const BYTE pro[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xFA };
   if (r->size < 0x19000 || !(g_tbh_real = (PTBH_)wxr_hook(r->base + 0x18F00, pro, sizeof pro, (void *)tb_height_hook))) { slog("[ldr] twinapi.appcore: title bar height not patched (unknown build)"); return; }
+  g_tb_visible_real = (void *)wxr_hook(r->base + 0x16860, pro, sizeof pro, (void *)tb_visible_hook);
+  { static const BYTE extend_pro[] = {0x40,0x53,0x48,0x83,0xec,0x20,0x84,0xd2,0xc6,0x41,0x78,0x01,0x0f,0x95,0xc2};
+    if (r->size > 0x44920) g_tb_extend_real = (void *)wxr_hook(r->base + 0x44910, extend_pro, sizeof extend_pro, (void *)tb_extend_hook); }
   slog("[ldr] twinapi.appcore: CoreApplicationViewTitleBar.Height 0 -> 32"); }
 
 /* Microsoft.UI.Input (WinAppSDK in the WinUI 3 Gallery, image size 0x186000): InputSiteWinRT::IsPointerInputOnUIThread (RVA 0x216D0)

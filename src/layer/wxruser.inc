@@ -54,16 +54,191 @@ __declspec(dllexport) BOOL WINAPI WxrSetLayeredWindowAttributes(HWND h, COLORREF
   if (!(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_LAYERED) && (GetWindowLongW(h, GWL_STYLE) & WS_CHILD)) return TRUE;
   return SetLayeredWindowAttributes(h, key, alpha, flags); }
 static HWND g_corewnd; static HWND g_lastwnd_created;
+
+/* shcore's current-window tracker is host-side on Win10: it watches top-level windows and
+   tells XAML when the CoreWindow changes. Win7 has no such tracker, so the API-set shims
+   need to retain the callbacks and replay the event when our CoreWindow is created.
+
+   The ABI below is from the 10.0.19041.3636 kernelbase/shcore implementation:
+     RegisterWindowMonitorChangeListener(HWND, IWindowMonitorChangeListener *, UINT64 *);
+     RegisterCurrentWindowChangeListener(ICurrentWindowChangeListener *, UINT64 *);
+     UnregisterWindowMonitorChangeListener(HWND, UINT64);
+     UnregisterCurrentWindowChangeListener(UINT64);
+     GetCurrentWindow(HWND *);
+   Both listener interfaces are COM-like and CurrentWindowChanged/WindowMoved is slot 3
+   (IUnknown takes slots 0..2). */
+typedef struct WxrWindowListener_ {
+  void *obj;
+  HWND hwnd;
+  UINT64 cookie;
+} WxrWindowListener;
+static WxrWindowListener g_current_window_listeners[8];
+static WxrWindowListener g_window_monitor_listeners[8];
+static volatile LONG g_window_listener_cookie = 0x57585200;
+static volatile LONG g_window_listener_ready;
+static HWND g_window_listener_pending;
+
+static void wxr_log_pointer_module(const char *label, void *p) {
+  HMODULE hm = NULL; WCHAR path[MAX_PATH] = L"";
+  if (p && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)p, &hm) && hm)
+    GetModuleFileNameW(hm, path, MAX_PATH);
+  slog("[win] %s=%p module=%ls rva=0x%llx", label, p,
+       path[0] ? path : L"<unknown>",
+       (unsigned long long)(p && hm ? (BYTE *)p - (BYTE *)hm : 0));
+}
+static void wxr_listener_addref(void *o) {
+  if (o) ((ULONG (STDMETHODCALLTYPE *)(void *))(*(void ***)o)[1])(o);
+}
+static void wxr_listener_release(void *o) {
+  if (o) ((ULONG (STDMETHODCALLTYPE *)(void *))(*(void ***)o)[2])(o);
+}
+static HRESULT wxr_listener_current_changed(void *o) {
+  if (!o) return E_INVALIDARG;
+  return ((HRESULT (STDMETHODCALLTYPE *)(void *))(*(void ***)o)[3])(o);
+}
+static HRESULT wxr_listener_window_moved(void *o, HWND h) {
+  if (!o) return E_INVALIDARG;
+  return ((HRESULT (STDMETHODCALLTYPE *)(void *, HWND))(*(void ***)o)[3])(o, h);
+}
+static int wxr_listener_slot(WxrWindowListener *slots, int n, void *o) {
+  int i, free_ = -1;
+  for (i = 0; i < n; i++) {
+    if (slots[i].obj == o) return i;
+    if (!slots[i].obj && free_ < 0) free_ = i;
+  }
+  return free_;
+}
+static void wxr_pending_current_window(HWND h) {
+  if (h) InterlockedExchangePointer((void *volatile *)&g_window_listener_pending, h);
+}
+/* Run from CoMsgWaitInProcessEvents, after CreateWindowInBandEx has returned and XAML is
+   ready to handle a window tracker callback. */
+static void wxr_listener_poll(void) {
+  HWND h; int i;
+  if (!InterlockedExchange(&g_window_listener_ready, 0)) return;
+  h = (HWND)InterlockedExchangePointer((void *volatile *)&g_window_listener_pending, NULL);
+  if (h && !IsWindow(h)) h = g_corewnd && IsWindow(g_corewnd) ? g_corewnd : NULL;
+  if (!h) return;
+  for (i = 0; i < (int)(sizeof g_window_monitor_listeners / sizeof g_window_monitor_listeners[0]); i++) {
+    void *o = g_window_monitor_listeners[i].obj;
+    if (!o) continue;
+    wxr_listener_addref(o);
+    { HRESULT hr = wxr_listener_window_moved(o, h);
+      slog("[win] WindowMonitorChangeListener(%p, hwnd=%p) -> 0x%08lX", o, (void *)h, (unsigned long)hr); }
+    wxr_listener_release(o);
+  }
+  for (i = 0; i < (int)(sizeof g_current_window_listeners / sizeof g_current_window_listeners[0]); i++) {
+    void *o = g_current_window_listeners[i].obj;
+    if (!o) continue;
+    wxr_listener_addref(o);
+    { HRESULT hr = wxr_listener_current_changed(o);
+      slog("[win] CurrentWindowChangeListener(%p, hwnd=%p) -> 0x%08lX", o, (void *)h, (unsigned long)hr); }
+    wxr_listener_release(o);
+  }
+}
+__declspec(dllexport) HRESULT WINAPI UpdateScalingInfoCache(void) {
+  slog("[dpi] UpdateScalingInfoCache");
+  return S_OK;
+}
+__declspec(dllexport) HRESULT WINAPI RegisterWindowMonitorChangeListener(
+    HWND hwnd, void *listener, UINT64 *cookie) {
+  int i;
+  if (!cookie) return E_POINTER;
+  *cookie = 0;
+  if (!listener) return E_INVALIDARG;
+  i = wxr_listener_slot(g_window_monitor_listeners,
+      (int)(sizeof g_window_monitor_listeners / sizeof g_window_monitor_listeners[0]), listener);
+  if (i < 0) return E_OUTOFMEMORY;
+  if (!g_window_monitor_listeners[i].obj) {
+    wxr_listener_addref(listener);
+    g_window_monitor_listeners[i].obj = listener;
+  }
+  g_window_monitor_listeners[i].hwnd = hwnd;
+  g_window_monitor_listeners[i].cookie = (UINT64)(ULONG)InterlockedIncrement(&g_window_listener_cookie);
+  *cookie = g_window_monitor_listeners[i].cookie;
+  slog("[win] RegisterWindowMonitorChangeListener(hwnd=%p listener=%p vt=%p) -> cookie=%llu",
+       (void *)hwnd, listener, listener ? *(void **)listener : NULL,
+       (unsigned long long)*cookie);
+  wxr_log_pointer_module("WindowMonitorListener vtable",
+                         listener ? *(void **)listener : NULL);
+  wxr_log_pointer_module("WindowMonitorListener slot 3",
+                         listener ? ((void **)*(void ***)listener)[3] : NULL);
+  return S_OK;
+}
+__declspec(dllexport) HRESULT WINAPI UnregisterWindowMonitorChangeListener(HWND hwnd, UINT64 cookie) {
+  int i;
+  for (i = 0; i < (int)(sizeof g_window_monitor_listeners / sizeof g_window_monitor_listeners[0]); i++) {
+    WxrWindowListener *s = &g_window_monitor_listeners[i];
+    if (s->cookie != cookie) continue;
+    slog("[win] UnregisterWindowMonitorChangeListener(hwnd=%p listener=%p cookie=%llu)",
+         (void *)hwnd, s->obj, (unsigned long long)cookie);
+    wxr_listener_release(s->obj);
+    memset(s, 0, sizeof *s);
+    return S_OK;
+  }
+  slog("[win] UnregisterWindowMonitorChangeListener(hwnd=%p cookie=%llu): unknown cookie",
+       (void *)hwnd, (unsigned long long)cookie);
+  return E_INVALIDARG;
+}
+__declspec(dllexport) HRESULT WINAPI RegisterCurrentWindowChangeListener(void *listener, UINT64 *cookie) {
+  int i;
+  if (!cookie) return E_POINTER;
+  *cookie = 0;
+  if (!listener) return E_INVALIDARG;
+  i = wxr_listener_slot(g_current_window_listeners,
+      (int)(sizeof g_current_window_listeners / sizeof g_current_window_listeners[0]), listener);
+  if (i < 0) return E_OUTOFMEMORY;
+  if (!g_current_window_listeners[i].obj) {
+    wxr_listener_addref(listener);
+    g_current_window_listeners[i].obj = listener;
+  }
+  g_current_window_listeners[i].cookie = (UINT64)(ULONG)InterlockedIncrement(&g_window_listener_cookie);
+  *cookie = g_current_window_listeners[i].cookie;
+  slog("[win] RegisterCurrentWindowChangeListener(listener=%p vt=%p) -> cookie=%llu",
+       listener, listener ? *(void **)listener : NULL, (unsigned long long)*cookie);
+  return S_OK;
+}
+__declspec(dllexport) HRESULT WINAPI UnregisterCurrentWindowChangeListener(UINT64 cookie) {
+  int i;
+  for (i = 0; i < (int)(sizeof g_current_window_listeners / sizeof g_current_window_listeners[0]); i++) {
+    WxrWindowListener *s = &g_current_window_listeners[i];
+    if (s->cookie != cookie) continue;
+    slog("[win] UnregisterCurrentWindowChangeListener(listener=%p cookie=%llu)",
+         s->obj, (unsigned long long)cookie);
+    wxr_listener_release(s->obj);
+    memset(s, 0, sizeof *s);
+    return S_OK;
+  }
+  slog("[win] UnregisterCurrentWindowChangeListener(cookie=%llu): unknown cookie",
+       (unsigned long long)cookie);
+  return E_INVALIDARG;
+}
+__declspec(dllexport) HRESULT WINAPI GetCurrentWindow(HWND *out) {
+  HWND h;
+  if (!out) return E_POINTER;
+  h = g_corewnd && IsWindow(g_corewnd) ? g_corewnd : NULL;
+  if (!h && g_lastwnd_created && IsWindow(g_lastwnd_created)) h = g_lastwnd_created;
+  if (!h) h = GetForegroundWindow();
+  *out = h;
+  slog("[win] GetCurrentWindow -> %p", (void *)h);
+  return S_OK;
+}
 __declspec(dllexport) HWND WINAPI CreateWindowInBandEx(DWORD ex, const WCHAR *cls, const WCHAR *name, DWORD style, int x, int y, int w, int h,
     HWND parent, HMENU menu, HINSTANCE inst, void *param, DWORD band, DWORD flags) {
   HWND r; DWORD ex0 = ex; ex &= ~0x00200000u;   /* WS_EX_NOREDIRECTIONBITMAP is Win8+ */
   r = CreateWindowExW(ex, cls, name, style, x, y, w, h, parent, menu, inst, param);
-  if (r) g_lastwnd_created = r;
+  if (r) {
+    g_lastwnd_created = r;
+    wxr_pending_current_window(r);
+    InterlockedExchange(&g_window_listener_ready, 1);
+  }
   slog("[win] CreateWindowInBandEx(ex=%lx class=%S band=%lu flags=%lx style=%lx %d,%d %dx%d parent=%p) -> %p err=%lu", ex0, ((ULONG_PTR)cls > 0xffff && cls) ? cls : L"<atom>", band, flags, style, x, y, w, h, (void *)parent, (void *)r, r ? 0 : GetLastError());
   return r;
 }
 #include "wxrinput.inc"   /* mouse -> WM_POINTER + GetPointerInfo & co. */
 __declspec(dllexport) BOOL WINAPI SetCoreWindow(HWND h, void *p) { (void)p; g_corewnd = h; slog("[win] SetCoreWindow(%p)", (void *)h); notify_dcomp_window(h);
+  wxr_pending_current_window(h); InterlockedExchange(&g_window_listener_ready, 1);
   if (h && GetWindowThreadProcessId(h, NULL) == GetCurrentThreadId()) in_install("SetCoreWindow"); return TRUE; }
 __declspec(dllexport) BOOL WINAPI GetProcessUIContextInformation(HANDLE hp, DWORD *ctx) { (void)hp; if (!ctx) return FALSE; ctx[0] = 0; ctx[1] = 0; slog("[win] GetProcessUIContextInformation"); return TRUE; }
 __declspec(dllexport) BOOL WINAPI IsShellFrameWindow(HWND h) { (void)h; return FALSE; }

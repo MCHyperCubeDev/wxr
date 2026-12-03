@@ -37,7 +37,8 @@ typedef LONG (NTAPI *PFN_NtQIP_)(HANDLE, int, PVOID, ULONG, PULONG);
 static int wxr_inject(HANDLE proc, const char *dll)
 {
     PFN_NtQIP_ q = (PFN_NtQIP_)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
-    struct { LONG st; PVOID peb; ULONG_PTR aff, prio, pid, ppid; } pbi; ULONG_PTR base = 0; SIZE_T n; IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS64 nt; BYTE blk[512]; BYTE *rb = NULL; DWORD rva, old;
+    struct { LONG st; PVOID peb; ULONG_PTR aff, prio, pid, ppid; } pbi; ULONG_PTR base = 0; SIZE_T n, block_size = 112 + strlen(dll) + 1; IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS64 nt; BYTE blk[512]; BYTE *rb = NULL; DWORD rva, old;
+    if (block_size > sizeof blk) { WXR_OUT("  [wxr]  layer DLL name is too long\n"); return 0; }
     memset(&pbi, 0, sizeof pbi);
     if (!q || q(proc, 0, &pbi, sizeof pbi, NULL) < 0 || !ReadProcessMemory(proc, (BYTE *)pbi.peb + 0x10, &base, 8, &n)) { WXR_OUT("  [wxr]  cannot read the PEB\n"); return 0; }
     if (!ReadProcessMemory(proc, (void *)base, &dos, sizeof dos, &n) || !ReadProcessMemory(proc, (void *)(base + dos.e_lfanew), &nt, sizeof nt, &n)) { WXR_OUT("  [wxr]  cannot read the exe headers\n"); return 0; }
@@ -46,14 +47,14 @@ static int wxr_inject(HANDLE proc, const char *dll)
     { IMAGE_SECTION_HEADER sh[96]; int ns = nt.FileHeader.NumberOfSections, s; if (ns > 96) ns = 96;
       if (!ReadProcessMemory(proc, (void *)(base + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader), sh, ns * sizeof sh[0], &n)) { WXR_OUT("  [wxr]  cannot read the section table\n"); return 0; }
       for (s = 0; s < ns && !rb; s++) { DWORD vs = sh[s].Misc.VirtualSize ? sh[s].Misc.VirtualSize : sh[s].SizeOfRawData, start = (sh[s].VirtualAddress + vs + 15) & ~15u, end = (sh[s].VirtualAddress + vs + 0xFFF) & ~0xFFFu;
-        if ((sh[s].Characteristics & IMAGE_SCN_MEM_WRITE) && end > start && end - start >= sizeof blk) rb = (BYTE *)(base + start); } }
+        if ((sh[s].Characteristics & IMAGE_SCN_MEM_WRITE) && end > start && end - start >= block_size) rb = (BYTE *)(base + start); } }
     if (!rb) { WXR_OUT("  [wxr]  no slack in a writable section of the exe for the import block\n"); return 0; }
     rva = (DWORD)((ULONG_PTR)rb - base); memset(blk, 0, sizeof blk);
     /* 0: 2 descriptors (40)  48: ILT  64: IAT  80: hint+name  112: dll name */
     { IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)blk; d->OriginalFirstThunk = rva + 48; d->Name = rva + 112; d->FirstThunk = rva + 64; }
-    *(ULONGLONG *)(blk + 48) = rva + 80; *(ULONGLONG *)(blk + 64) = rva + 80; memcpy(blk + 82, "WxrUnimpl", 11); lstrcpynA((char *)blk + 112, dll, 200);
-    if (!VirtualProtectEx(proc, rb, sizeof blk, PAGE_READWRITE, &old) || !WriteProcessMemory(proc, rb, blk, sizeof blk, &n)) { WXR_OUT("  [wxr]  cannot write the import block (%lu)\n", GetLastError()); return 0; }
-    VirtualProtectEx(proc, rb, sizeof blk, old, &old);
+    *(ULONGLONG *)(blk + 48) = rva + 80; *(ULONGLONG *)(blk + 64) = rva + 80; memcpy(blk + 82, "WxrUnimpl", sizeof "WxrUnimpl"); memcpy(blk + 112, dll, block_size - 112);
+    if (!VirtualProtectEx(proc, rb, block_size, PAGE_READWRITE, &old) || !WriteProcessMemory(proc, rb, blk, block_size, &n)) { WXR_OUT("  [wxr]  cannot write the import block (%lu)\n", GetLastError()); return 0; }
+    VirtualProtectEx(proc, rb, block_size, old, &old);
     nt.OptionalHeader.DataDirectory[1].VirtualAddress = rva; nt.OptionalHeader.DataDirectory[1].Size = 40;
     nt.OptionalHeader.DataDirectory[11].VirtualAddress = 0; nt.OptionalHeader.DataDirectory[11].Size = 0;
     if (!VirtualProtectEx(proc, (void *)(base + dos.e_lfanew), sizeof nt, PAGE_READWRITE, &old) || !WriteProcessMemory(proc, (void *)(base + dos.e_lfanew), &nt, sizeof nt, &n)) { WXR_OUT("  [wxr]  cannot patch the exe headers (%lu)\n", GetLastError()); return 0; }

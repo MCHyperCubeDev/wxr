@@ -87,7 +87,8 @@ float comp_ease(CObj *e, float t)
 
 /* ============================ key-frame animations ============================ */
 static void anim_init(CObj *o) { Anim *a = (Anim *)o; a->duration = 10000000; a->iterCount = 1; a->dim = 1; }
-static void anim_destroy(CObj *o) { Anim *a = (Anim *)o; int i; for (i = 0; i < a->nkf; i++) { if (a->kf[i].ease) comp_release(a->kf[i].ease); if (a->kf[i].xs) HeapFree(GetProcessHeap(), 0, a->kf[i].xs); }
+static void key_clear(KFrame *key) { if (key->ease) comp_release(key->ease); if (key->path) comp_release(key->path); if (key->xs) HeapFree(GetProcessHeap(),0,key->xs); }
+static void anim_destroy(CObj *o) { Anim *a = (Anim *)o; int i; for (i = 0; i < a->nkf; i++) key_clear(&a->kf[i]);
     if (a->kf) HeapFree(GetProcessHeap(), 0, a->kf); if (a->expr) HeapFree(GetProcessHeap(), 0, a->expr); if (a->target) HeapFree(GetProcessHeap(), 0, a->target);
     for (i = 0; i < a->npar; i++) comp_anim_par_clear(&a->par[i]); if (a->par) HeapFree(GetProcessHeap(), 0, a->par); }
 static void kf_scalar_init(CObj *o) { ((Anim *)o)->dim = 1; }
@@ -98,14 +99,14 @@ static void kf_col_init(CObj *o) { ((Anim *)o)->dim = 4; ((Anim *)o)->isColor = 
 static void kf_bool_init(CObj *o) { ((Anim *)o)->dim = 1; ((Anim *)o)->isBool = 1; }
 static HRESULT kf_insert(void *This, float t, const float *v, void *easeIface)
 {
-    Anim *a = (Anim *)OBJ_OF(This); int i; KFrame k;
+    Anim *a = (Anim *)OBJ_OF(This); int i; KFrame k = {0};
     if (!(t >= 0.0f && t <= 1.0f)) return E_INVALIDARG;
     if (a->nkf == a->cap) {
         int nc = a->cap ? a->cap * 2 : 4; KFrame *n = (KFrame *)HeapAlloc(GetProcessHeap(), 0, (size_t)nc * sizeof(KFrame)); if (!n) return E_OUTOFMEMORY;
         if (a->kf) { memcpy(n, a->kf, (size_t)a->nkf * sizeof(KFrame)); HeapFree(GetProcessHeap(), 0, a->kf); } a->kf = n; a->cap = nc;
     }
     k.t = t; k.expr = 0; memcpy(k.v, v, sizeof k.v); k.ease = easeIface ? OBJ_OF(easeIface) : NULL; if (k.ease) comp_addref(k.ease);
-    for (i = 0; i < a->nkf; i++) if (a->kf[i].t == t) { if (a->kf[i].ease) comp_release(a->kf[i].ease); a->kf[i] = k; return S_OK; }   /* same key replaces */
+    for (i = 0; i < a->nkf; i++) if (a->kf[i].t == t) { key_clear(&a->kf[i]); a->kf[i] = k; return S_OK; }
     for (i = a->nkf; i > 0 && a->kf[i - 1].t > t; i--) a->kf[i] = a->kf[i - 1];
     a->kf[i] = k; a->nkf++; return S_OK;
 }
@@ -121,6 +122,24 @@ KFI(IColorKeyFrameAnimation, Col, f[0] = v.A; f[1] = v.R; f[2] = v.G; f[3] = v.B
 HRESULT STDMETHODCALLTYPE CI_(IBooleanKeyFrameAnimation, InsertKeyFrame)(W(IBooleanKeyFrameAnimation) *This, float t, boolean v) { float f[4] = {0}; f[0] = v ? 1.0f : 0.0f; return kf_insert(This, t, f, NULL); }
 
 #define AN(T) ((Anim *)OBJ_OF(T))
+HRESULT STDMETHODCALLTYPE CI_(ICompositor5, CreatePathKeyFrameAnimation)(W(ICompositor5) *This,W(IPathKeyFrameAnimation) **result) {
+    if (!result) return E_POINTER;
+    CObj *anim=comp_new(CLS_PathKeyFrameAnimation,OBJ_OF(This)); if (!anim) return E_OUTOFMEMORY;
+    HRESULT hr=comp_qi(anim,&IID_(IPathKeyFrameAnimation),(void **)result); comp_release(anim); return hr;
+}
+HRESULT STDMETHODCALLTYPE CI_(IPathKeyFrameAnimation, InsertKeyFrame_2)(W(IPathKeyFrameAnimation) *This,float time,W(ICompositionPath) *path,W(ICompositionEasingFunction) *curve) {
+    float value[4]={time}; if (!path) return E_INVALIDARG;
+    CObj *object=OBJ_OF(path); comp_addref(object);
+    HRESULT hr=kf_insert(This,time,value,curve);
+    if (SUCCEEDED(hr)) {
+        Anim *anim=AN(This);
+        for (int index=0;index<anim->nkf;index++) if (anim->kf[index].t==time) { anim->kf[index].path=object; return S_OK; }
+    }
+    comp_release(object); return hr;
+}
+HRESULT STDMETHODCALLTYPE CI_(IPathKeyFrameAnimation, InsertKeyFrame)(W(IPathKeyFrameAnimation) *This,float time,W(ICompositionPath) *path) {
+    return CI_(IPathKeyFrameAnimation, InsertKeyFrame_2)(This,time,path,NULL);
+}
 #define KPROP(name, type, field) \
  HRESULT STDMETHODCALLTYPE CI_(IKeyFrameAnimation, get_##name)(W(IKeyFrameAnimation) *This, type *r) { *r = (type)AN(This)->field; return S_OK; } \
  HRESULT STDMETHODCALLTYPE CI_(IKeyFrameAnimation, put_##name)(W(IKeyFrameAnimation) *This, type v) { AN(This)->field = v; return S_OK; }
@@ -287,12 +306,15 @@ HRESULT comp_start_animation(CObj *target, const WCHAR *name, CObj *anim)
         comp_invalidate(&c->o); return S_OK;
     }
     if (!comp_is_a(anim->cls, CLS_KeyFrameAnimation)) { static LONG once; if (!InterlockedExchange(&once, 1)) comp_log("StartAnimation('%ls'): %s is not run (only key-frame animations are evaluated); returning S_OK\n", name, g_cd[anim->cls].sname); return S_OK; }
-    if (!comp_prop_get(target, name, &dim, v)) { unknown_prop("StartAnimation", target, name); return S_OK; }
+    BOOL path_anim = anim->cls==CLS_PathKeyFrameAnimation && target->cls==CLS_CompositionPathGeometry && !_wcsicmp(name,L"Path");
+    if (path_anim) memset(v,0,sizeof v);
+    else if (!comp_prop_get(target, name, &dim, v)) { unknown_prop("StartAnimation", target, name); return S_OK; }
     (void)anim_dim_ok;
     for (pp = &c->active; *pp; ) { ActiveAnim *x = *pp; if (x->target == target && !_wcsicmp(x->prop, name)) { *pp = x->next; comp_aa_free(&c->o, x); } else pp = &x->next; }
     a = (ActiveAnim *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *a); if (!a) return E_OUTOFMEMORY;
     a->target = target; comp_addref(target); a->ctx = ctx; comp_addref(ctx); a->anim = anim; comp_addref(anim); lstrcpynW(a->prop, name, 64);
     a->t0 = comp_clock(); memcpy(a->start, v, sizeof a->start); a->have_start = 1;
+    if (path_anim) comp_assign(&a->start_path,((PathGeo *)target)->path);
     a->next = c->active; c->active = a; comp_batch_attach(&c->o, a);
     comp_invalidate(&c->o); return S_OK;
 }
@@ -315,7 +337,7 @@ int comp_has_active(CObj *comp)
     return 0;
 }
 
-void comp_aa_free(CObj *comp, ActiveAnim *x) { comp_batch_detach(comp, x); if (x->ctl) comp_release(x->ctl); comp_release(x->anim); comp_release(x->target); if (x->ctx) comp_release(x->ctx); HeapFree(GetProcessHeap(), 0, x); }
+void comp_aa_free(CObj *comp, ActiveAnim *x) { comp_batch_detach(comp, x); if (x->ctl) comp_release(x->ctl); if (x->start_path) comp_release(x->start_path); comp_release(x->anim); comp_release(x->target); if (x->ctx) comp_release(x->ctx); HeapFree(GetProcessHeap(), 0, x); }
 
 /* ============================ AnimationController ============================
    TryGetAnimationController(prop) hands out the controller of the animation running on that property (created on first request). WinUI's
@@ -353,6 +375,7 @@ static const float *kf_val(Anim *a, ActiveAnim *aa, int j, float *tmp)
 static void kf_value(Anim *a, ActiveAnim *aa, float p, float *out)
 {
     int i, d = a->dim; KFrame first; const KFrame *k = a->kf; int n = a->nkf; float tmpv[2][16];
+    if (a->o.cls==CLS_PathKeyFrameAnimation) { out[0]=p; return; }
     if (n == 0) { memcpy(out, aa->start, sizeof(float) * 4); return; }
     if (a->isBool) { float cur = k[0].t <= p ? KV(0)[0] : aa->start[0]; for (i = 0; i < n; i++) if (k[i].t <= p) cur = KV(i)[0]; out[0] = cur; return; }
     /* implicit start key at t=0 holding the value the property had when the animation started */
@@ -395,7 +418,19 @@ void comp_tick(CObj *co)
     for (pp = &c->active; *pp; ) {
         ActiveAnim *x = *pp; float v[16] = {0}; int valid, fin = eval_anim(x, now, v, &valid), dim = ((Anim *)x->anim)->dim; n_anim++;
         if (valid && !(x->have_last && !memcmp(v, x->last, sizeof x->last))) {
-            memcpy(x->last, v, sizeof x->last); x->have_last = 1; comp_prop_set(x->target, x->prop, ((Anim *)x->anim)->isColor ? 4 : dim, v); }
+            memcpy(x->last, v, sizeof x->last); x->have_last = 1;
+            if (x->anim->cls==CLS_PathKeyFrameAnimation && x->target->cls==CLS_CompositionPathGeometry) {
+                Anim *anim=(Anim *)x->anim; CObj *from=x->start_path; float begin=0;
+                for (int index=0;index<anim->nkf;index++) {
+                    KFrame *key=&anim->kf[index];
+                    if (v[0]<=key->t) {
+                        float phase=key->t>begin ? (v[0]-begin)/(key->t-begin) : 1;
+                        comp_path_sample((PathGeo *)x->target,from,key->path,comp_ease(key->ease,phase)); break;
+                    }
+                    from=key->path; begin=key->t;
+                    if (index+1==anim->nkf) comp_path_sample((PathGeo *)x->target,from,from,1);
+                }
+            } else comp_prop_set(x->target, x->prop, ((Anim *)x->anim)->isColor ? 4 : dim, v); }
         if (fin) { *pp = x->next; comp_aa_free(&c->o, x); } else pp = &x->next;
     }
     tq1 = comp_clock();

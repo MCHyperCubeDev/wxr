@@ -26,6 +26,9 @@ typedef LONG NTSTATUS;
 #undef STATUS_NO_MEMORY
 #define STATUS_NO_MEMORY ((NTSTATUS)0xC0000017)
 #define ERROR_NO_PACKAGE_ID       15700
+#ifndef E_BOUNDS
+#define E_BOUNDS ((HRESULT)0x8000000BL)   /* MinGW's Win7 headers predate the documented Win8 HRESULT */
+#endif
 
 /* ---------------- logging ----------------
    Retail builds (build.ps1 retail, -DWXR_RETAIL) log nothing: slog returns before formatting, so wxrsys.log is never written. */

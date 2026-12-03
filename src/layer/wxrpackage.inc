@@ -12,6 +12,9 @@ typedef struct { WCHAR name[128], publisher[300], resid[64], pubid[16], family[1
 static PKGENT_ g_ent[24]; static int g_nent; static WCHAR g_appid[64], g_aumid[240], g_store[MAX_PATH]; static volatile LONG g_pkg_tried, g_pkg_busy;
 static int g_app_fulltrust;
 static PKGENT_ g_pcat[64]; static int g_npcat;
+typedef struct { WCHAR text[520]; UINT32 flags; USHORT ref; } PKGPROP_;
+static PKGPROP_ g_resprops[7], g_appprops[7];
+static BYTE g_resctx_tag, g_appctx_tag;
 
 /* PublisherId = base32 ("0123456789abcdefghjkmnpqrstvwxyz") of the first 8 bytes of SHA-256(UTF-16LE publisher) */
 static int pkg_publisher_id(const WCHAR *pub, WCHAR *out) {
@@ -53,6 +56,46 @@ static int ent_from_manifest(PKGENT_ *e, const char *buf, const WCHAR *dir) {
   if (!e->name[0] || !e->publisher[0] || !pkg_publisher_id(e->publisher, e->pubid)) return 0;
   ent_names(e); wcsncpy(e->path, dir, MAX_PATH - 1); return 1;
 }
+static void pkg_prop_utf8(PKGPROP_ *p, const char *s, const WCHAR *dir, int is_path, USHORT ref) {
+  if (!s || !*s) return;
+  if (is_path && !(s[0] && s[1] == ':' && (s[2] == '\\' || s[2] == '/')) &&
+      !(s[0] == '\\' && s[1] == '\\')) {
+    char joined[800]; _snprintf(joined, sizeof joined - 1, "%ls\\%s", dir, s); joined[sizeof joined - 1] = 0;
+    MultiByteToWideChar(CP_UTF8, 0, joined, -1, p->text, ARRAYSIZE(p->text));
+  } else MultiByteToWideChar(CP_UTF8, 0, s, -1, p->text, ARRAYSIZE(p->text));
+  if (p->text[ARRAYSIZE(p->text) - 1]) p->text[ARRAYSIZE(p->text) - 1] = 0;
+  if (is_path) { WCHAR *q; for (q = p->text; *q; q++) if (*q == L'/') *q = L'\\'; }
+  p->flags = is_path ? 1 : 0;
+  p->ref = ref;
+}
+static void pkg_prop_manifest_text(const char *buf, const char *tag, PKGPROP_ *p, const WCHAR *dir, int is_path, USHORT ref) {
+  char open[64], close[64], value[800]; const char *a, *b; size_t n;
+  _snprintf(open, sizeof open, "<%s>", tag); _snprintf(close, sizeof close, "</%s>", tag);
+  a = strstr(buf, open); if (!a) return; a += strlen(open); b = strstr(a, close); if (!b) return;
+  n = (size_t)(b - a); if (n >= sizeof value) n = sizeof value - 1; memcpy(value, a, n); value[n] = 0;
+  if (!ref && !is_path && !_strnicmp(value, "ms-resource:", 12)) ref = 0x89;
+  pkg_prop_utf8(p, value, dir, is_path, ref);
+}
+static void pkg_load_manifest_props(const char *buf, const char *app, const WCHAR *dir) {
+  char value[800]; const char *ve, *tile;
+  memset(g_resprops, 0, sizeof g_resprops); memset(g_appprops, 0, sizeof g_appprops);
+  pkg_prop_manifest_text(buf, "DisplayName", &g_resprops[1], dir, 0, 0);
+  pkg_prop_manifest_text(buf, "PublisherDisplayName", &g_resprops[2], dir, 0, 0);
+  pkg_prop_manifest_text(buf, "Logo", &g_resprops[4], dir, 1, 0x94);
+  if (!app) return;
+  ve = strstr(app, "<uap:VisualElements ");
+  if (!ve) ve = strstr(app, "<VisualElements ");
+  if (!ve) return;
+  if (xml_attr(ve, "DisplayName", value, sizeof value)) {
+    pkg_prop_utf8(&g_appprops[1], value, dir, 0, !_strnicmp(value, "ms-resource:", 12) ? 0x89 : 0);
+  }
+  if (xml_attr(ve, "Description", value, sizeof value)) pkg_prop_utf8(&g_appprops[3], value, dir, 0, 0);
+  if (xml_attr(ve, "Square150x150Logo", value, sizeof value)) pkg_prop_utf8(&g_appprops[4], value, dir, 1, 0x91);
+  if (xml_attr(ve, "Square44x44Logo", value, sizeof value)) pkg_prop_utf8(&g_appprops[5], value, dir, 1, 0x92);
+  tile = strstr(ve, "<uap:DefaultTile ");
+  if (!tile) tile = strstr(ve, "<DefaultTile ");
+  if (tile && xml_attr(tile, "Wide310x150Logo", value, sizeof value)) pkg_prop_utf8(&g_appprops[6], value, dir, 1, 0x93);
+}
 static void pkg_scan_store(void) {
   WCHAR pat[MAX_PATH + 8]; WIN32_FIND_DATAW fd; HANDLE h;
   _snwprintf(pat, MAX_PATH + 8, L"%ls\\*", g_store); h = FindFirstFileW(pat, &fd); if (h == INVALID_HANDLE_VALUE) return;
@@ -62,11 +105,28 @@ static void pkg_scan_store(void) {
   FindClose(h);
 }
 static int ver_ge(const USHORT *a, const USHORT *b) { int i; for (i = 3; i >= 0; i--) { if (a[i] != b[i]) return a[i] > b[i]; } return 1; }
+/* Packaged Win32 entry points are usually in a subdirectory (e.g. App\App.exe), while AppxManifest.xml is at the package
+   root.  The original lookup only checked beside the exe, so those processes stayed unpackaged and XAML fail-fasted from
+   FrameworkApplicationFactory::Start. */
+static int pkg_find_manifest(const WCHAR *exeDir, WCHAR *manifest) {
+  WCHAR dir[MAX_PATH], *slash;
+  if (GetEnvironmentVariableW(L"WXR_PACKAGE_MANIFEST", manifest, MAX_PATH)) return 1;
+  wcsncpy(dir, exeDir, MAX_PATH - 1); dir[MAX_PATH - 1] = 0;
+  for (;;) {
+    _snwprintf(manifest, MAX_PATH, L"%ls\\AppxManifest.xml", dir);
+    if (GetFileAttributesW(manifest) != INVALID_FILE_ATTRIBUTES) return 1;
+    slash = wcsrchr(dir, L'\\');
+    if (!slash || slash == dir || (slash == dir + 2 && dir[1] == L':')) break;
+    *slash = 0;
+  }
+  manifest[0] = 0;
+  return 0;
+}
 static void pkg_load(void) {
   WCHAR mp[MAX_PATH], exe[MAX_PATH], *sl, dir[MAX_PATH]; char *buf, a[400], *ap, *dep; int i;
   if (g_pkg_tried) return; if (InterlockedExchange(&g_pkg_busy, 1)) { while (!g_pkg_tried) Sleep(1); return; }
   GetModuleFileNameW(NULL, exe, MAX_PATH); wcscpy(dir, exe); sl = wcsrchr(dir, L'\\'); if (sl) *sl = 0;
-  if (GetEnvironmentVariableW(L"WXR_PACKAGE_MANIFEST", mp, MAX_PATH) == 0) _snwprintf(mp, MAX_PATH, L"%ls\\AppxManifest.xml", dir);
+  pkg_find_manifest(dir, mp);
   buf = read_text(mp);
   if (buf && ent_from_manifest(&g_ent[0], buf, dir)) {
     /* the head package path is the manifest's folder */
@@ -81,6 +141,7 @@ static void pkg_load(void) {
       if (!ap) ap = first;
       if (ap && xml_attr(ap, "Id", a, sizeof a)) MultiByteToWideChar(CP_UTF8, 0, a, -1, g_appid, 64);
       g_app_fulltrust = ap && xml_attr(ap, "EntryPoint", a, sizeof a) && !strcmp(a, "Windows.FullTrustApplication"); }
+    pkg_load_manifest_props(buf, ap, g_ent[0].path);
     _snwprintf(g_aumid, 240, L"%ls!%ls", g_ent[0].family, g_appid[0] ? g_appid : L"App");
     /* package store */
     if (!GetEnvironmentVariableW(L"WXR_PACKAGE_STORE", g_store, MAX_PATH)) {   /* the WXR root's WindowsApps */
@@ -245,13 +306,73 @@ __declspec(dllexport) LONG WINAPI FindPackagesByPackageFamily(PCWSTR family, UIN
 }
 __declspec(dllexport) LONG WINAPI GetPackagesByPackageFamily(PCWSTR family, UINT32 *count, PWSTR *fulls, UINT32 *bufLen, PWSTR buf) { return FindPackagesByPackageFamily(family, 0, count, fulls, bufLen, buf, NULL); }
 
-/* the PRI "context" APIs take the output as the THIRD argument (reserved, reserved2, ctx); an opaque non-NULL handle is enough for now */
-static LONG pkg_ctx(const char *nm, void **ctx) { pkg_load(); if (!g_nent) return ERROR_NO_PACKAGE_ID; if (!ctx) return ERROR_INVALID_PARAMETER; *ctx = (void *)HEAD_; slog("[pkg] %s -> context %p", nm, *ctx); return ERROR_SUCCESS; }
+/* The PRI APIs expose property lists from a context.  Win10 stores each property as:
+   UINT16 version=0x100, UINT32 block bytes, UINT16 string bytes, WCHAR[] including NUL. */
+static LONG pkg_ctx(const char *nm, void **ctx) {
+  pkg_load(); if (!g_nent) return ERROR_NO_PACKAGE_ID; if (!ctx) return ERROR_INVALID_PARAMETER;
+  *ctx = strstr(nm, "ApplicationResourcesContext") ? (void *)&g_appctx_tag : (void *)&g_resctx_tag;
+  slog("[pkg] %s -> context %p", nm, *ctx); return ERROR_SUCCESS;
+}
 __declspec(dllexport) LONG WINAPI GetCurrentPackageResourcesContext(void *a, void *b, void **ctx) { (void)a; (void)b; return pkg_ctx("GetCurrentPackageResourcesContext", ctx); }
 __declspec(dllexport) LONG WINAPI GetCurrentPackageApplicationResourcesContext(void *a, void *b, void **ctx) { (void)a; (void)b; return pkg_ctx("GetCurrentPackageApplicationResourcesContext", ctx); }
 __declspec(dllexport) LONG WINAPI GetCurrentPackageGlobalizationContext(void *a, void *b, void **ctx) { (void)a; (void)b; return pkg_ctx("GetCurrentPackageGlobalizationContext", ctx); }
+/* ext-ms-win-mrmcorer-resmanager-l1-1-0 forwards this private API to MrmCoreR.  Keep a thin
+   wrapper around the real export so a manifest display-name failure is visible in the log. */
+typedef LONG (WINAPI *PKG_MRMFIELD_)(UINT32 mode, UINT32 field, void *p3, void *p4, void *p5);
+static PKG_MRMFIELD_ pkg_mrmfield(void) {
+  HMODULE m = GetModuleHandleW(L"MrmCoreR.dll");
+  return m ? (PKG_MRMFIELD_)GetProcAddress(m, "GetStringValueForManifestField") : NULL;
+}
+__declspec(dllexport) LONG WINAPI WxrGetStringValueForManifestField(UINT32 mode, UINT32 field, void *p3, void *p4, void *p5) {
+  PKG_MRMFIELD_ fn = pkg_mrmfield(); LONG r;
+  PKGPROP_ *p = mode == 2 ? &g_appprops[field < 7 ? field : 0] : &g_resprops[field < 7 ? field : 0];
+  ULONG_PTR cap = (ULONG_PTR)p3; PWSTR dst = (PWSTR)p4; SIZE_T *need = (SIZE_T *)p5; WCHAR value[520];
+  if (p4 && p3) *(USHORT *)p4 = 0;
+  if (p5) *(SIZE_T *)p5 = 0;
+  if (p->text[0]) {
+    const WCHAR *src = p->text;
+    if (field == 1 && !_wcsnicmp(src, L"ms-resource:", 12)) {
+      WCHAR app[400], ini[MAX_PATH];
+      lstrcpynW(app, g_aumid, ARRAYSIZE(app));
+      { WCHAR *c; for (c = app; *c; c++) if (wcschr(L"\\/:*?\"<>|", *c)) *c = L'_'; }
+      _snwprintf(ini, MAX_PATH, L"%ls\\ProgramData\\Shell\\%ls.ini", g_wxr_root, app);
+      if (!GetPrivateProfileStringW(L"app", L"DisplayName", HEAD_->name, value, ARRAYSIZE(value), ini)) value[0] = 0;
+      src = value[0] ? value : HEAD_->name;
+    }
+    { SIZE_T n = wcslen(src) + 1; if (need) *need = n;
+      if (!dst) r = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+      else if (cap < n) r = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+      else { memcpy(dst, src, n * sizeof(WCHAR)); r = ERROR_SUCCESS; } }
+    slog("[pkg] GetStringValueForManifestField mode=%lu field=%lu -> \"%ls\" (0x%08lx)", mode, field, src, (ULONG)r);
+    return r;
+  }
+  if (!fn) { slog("[pkg] GetStringValueForManifestField mode=%lu field=%lu p3=%p p4=%p p5=%p -> MrmCoreR export missing", mode, field, p3, p4, p5); return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND); }
+  r = fn(mode, field, p3, p4, p5);
+  slog("[pkg] GetStringValueForManifestField mode=%lu field=%lu p3=%p p4=%p p5=%p -> 0x%08lx", mode, field, p3, p4, p5, (ULONG)r);
+  return r;
+}
 __declspec(dllexport) LONG WINAPI GetCurrentPackageContext(void *a, void *b, void **ctx) { (void)a; (void)b; return pkg_ctx("GetCurrentPackageContext", ctx); }
 __declspec(dllexport) LONG WINAPI GetCurrentPackageApplicationContext(void *a, void *b, void **ctx) { (void)a; (void)b; return pkg_ctx("GetCurrentPackageApplicationContext", ctx); }
+__declspec(dllexport) LONG WINAPI GetPackageResourcesProperty(void *ctx, ULONG id, UINT32 *size, void *buf, UINT32 *flags) {
+  const PKGPROP_ *p; UINT32 string_bytes, need; BYTE *out;
+  if (!ctx || !size || (*size && !buf)) return ERROR_INVALID_PARAMETER;
+  if (id < 1 || id > 6) return ERROR_INVALID_PARAMETER;
+  p = (ctx == (void *)&g_appctx_tag) ? &g_appprops[id] : &g_resprops[id];
+  if (!p->text[0]) { if (flags) *flags = 0; slog("[pkg] GetPackageResourcesProperty(%s id %lu) -> not found", ctx == (void *)&g_appctx_tag ? "app" : "package", id); return ERROR_NOT_FOUND; }
+  if (flags) *flags = p->flags;
+  if (p->ref) {
+    need = 12;
+    if (!buf || *size < need) { *size = need; slog("[pkg] GetPackageResourcesProperty(%s id %lu) -> ref 0x%x", ctx == (void *)&g_appctx_tag ? "app" : "package", id, p->ref); return ERROR_INSUFFICIENT_BUFFER; }
+    out = (BYTE *)buf; *(USHORT *)(out + 0) = 0x0400; *(UINT32 *)(out + 2) = need; *(USHORT *)(out + 6) = 4; *(UINT32 *)(out + 8) = p->ref;
+    *size = need; slog("[pkg] GetPackageResourcesProperty(%s id %lu) -> ref 0x%x", ctx == (void *)&g_appctx_tag ? "app" : "package", id, p->ref); return ERROR_SUCCESS;
+  }
+  string_bytes = (UINT32)(wcslen(p->text) + 1) * 2;
+  if (string_bytes > 0xffff) string_bytes = 0xffff;
+  need = 8 + string_bytes;
+  if (!buf || *size < need) { *size = need; slog("[pkg] GetPackageResourcesProperty(%s id %lu) -> size %lu", ctx == (void *)&g_appctx_tag ? "app" : "package", id, need); return ERROR_INSUFFICIENT_BUFFER; }
+  out = (BYTE *)buf; *(USHORT *)(out + 0) = 0x0100; *(UINT32 *)(out + 2) = need; *(USHORT *)(out + 6) = (USHORT)string_bytes; memcpy(out + 8, p->text, string_bytes);
+  *size = need; slog("[pkg] GetPackageResourcesProperty(%s id %lu) -> %ls", ctx == (void *)&g_appctx_tag ? "app" : "package", id, p->text); return ERROR_SUCCESS;
+}
 
 /* kernelbase: AppXGetOSMaxVersionTested(?, UINT64 *version): callers pre-set the result to 10.0.0.0 and compare it with the legacy 6.x values */
 __declspec(dllexport) HRESULT WINAPI AppXGetOSMaxVersionTested(void *id, UINT64 *ver) { (void)id; (void)ver; return S_OK; }

@@ -29,6 +29,7 @@ __declspec(dllexport) DWORD WINAPI CoMsgWaitInProcessEvents(void *ctx, DWORD n, 
   for (;;) {
     DWORD el, slice;
     view_call_poll();
+    wxr_listener_poll();
     cm_poll();   /* CoreMessaging port packets -> 0x60/1 posted to its adapter window, seen below as input */
     { DWORD qs = qs_peek(mask); static volatile LONG nret; if (((flags & 4) ? (DWORD)(qs | (qs >> 16)) : (DWORD)HIWORD(qs)) & mask) { if (InterlockedIncrement(&nret) <= 30) slog("[pump] CoMsgWait tid %lu: input qs=%08lx -> return %lu", GetCurrentThreadId(), qs, n); return WAIT_OBJECT_0 + n; } }
     el = GetTickCount() - t0; if (ms != INFINITE && el >= ms) return WAIT_TIMEOUT;

@@ -48,6 +48,12 @@ Installed apps appear in the Start menu under **WXR**. **WXR > Tools** has **Uni
 
 ![Showcase](docs/images/showcaseimage1.png)
 
+Windows Clock running on Windows 7, with its application title bar, native window controls and wallpaper-tinted background:
+
+![Windows Clock on Windows 7](docs/images/windows-clock-win7.jpg)
+
+See the [implementation and validation summary](docs/WORK_SUMMARY_2026-12-04.md) for the related compatibility changes.
+
 ## Commands
 
 Everything the GUI does can also be done from a command prompt. The tools are in `<root>\Layer`, except `wxrsetup.exe`, which is in `<root>\Setup`. `--root <folder>` picks the installation. Without it, the Layer tools use the installation they are in, and `wxrsetup` uses `%WXR_ROOT%`, else `C:\WXR`.

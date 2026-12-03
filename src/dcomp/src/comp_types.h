@@ -61,7 +61,7 @@ HRESULT comp_return_default(CObj *o, void **out);
 /* ---- compositor ---- */
 typedef struct ActiveAnim {
     struct ActiveAnim *next; CObj *target; CObj *ctx; CObj *anim; WCHAR prop[64];
-    LONGLONG t0; float start[16]; int have_start; CObj *batches[4]; int nb;
+    LONGLONG t0; float start[16]; int have_start; CObj *start_path; CObj *batches[4]; int nb;
     CObj *ctl;                         /* AnimationController from TryGetAnimationController: paused = evaluated at its Progress */
     float last[16]; int have_last;     /* last value written: an unchanged value is not written again (a write invalidates = another frame) */
 } ActiveAnim;
@@ -87,6 +87,7 @@ typedef struct Visual {
 } Visual;
 typedef struct Container { Visual v; struct Visual **kids; int nkids, cap; CObj *coll; } Container;
 typedef struct Sprite { Container c; CObj *brush; CObj *shadow; } Sprite;
+typedef struct Layer { Container c; CObj *effect; } Layer;
 typedef struct DcVis { CObj *rectgeo, *geoclip, *content, *surfbrush; void *xform /* HObj* transform object */; Visual *tparent; BYTE hasclip; } DcVis;
 int dc_visual_free(Visual *v);
 typedef struct VisualColl { CObj o; Container *owner; } VisualColl;
@@ -158,7 +159,8 @@ void dcomp_commit_done(CObj *comp);                /* dc_commit: signal that eve
 int comp_pset_dim(int kind);
 
 /* ---- animations ---- */
-typedef struct KFrame { float t; float v[4]; CObj *ease; int expr; WCHAR *xs; } KFrame;   /* expr: expression key frame; xs = its text (evaluated while the animation runs; not evaluable -> the start value) */
+typedef struct KFrame { float t; float v[4]; CObj *ease; int expr; WCHAR *xs; CObj *path; } KFrame;
+void comp_path_sample(PathGeo *target,CObj *from,CObj *to,float progress);
 /* Set*Parameter: obj = a composition object of ours; ext = a foreign IAnimationObject (a XAML UIElement), whose members are resolved to
    the composition object backing them with IAnimationObject::PopulatePropertyInfo (xc = the answers so far, obj NULL = "has no such
    property"); otherwise n floats */

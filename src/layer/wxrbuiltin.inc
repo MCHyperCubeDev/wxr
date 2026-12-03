@@ -55,6 +55,58 @@ static void knownfolders_patch(void *factory) {
     if (VirtualProtect(&vt[6], 4 * sizeof(void *), PAGE_READWRITE, &old)) { for (k = 0; k < 4; k++) { g_kf_orig[k] = vt[6 + k]; vt[6 + k] = fns[k]; } VirtualProtect(&vt[6], 4 * sizeof(void *), old, &old);
       if (VirtualProtect(&vt[11], sizeof(void *), PAGE_READWRITE, &old)) { g_kf_rem = vt[11]; vt[11] = (void *)kf_getrem; VirtualProtect(&vt[11], sizeof(void *), old, &old); } slog("[storage] KnownFolders libraries: plain-folder fallback installed"); }
     ((IUnknown *)s)->lpVtbl->Release((IUnknown *)s); } }
+static HRESULT (WINAPI *original_ui_color)(void *, int, BYTE *);
+static SRWLOCK accent_patch_lock = SRWLOCK_INIT;
+static HRESULT WINAPI ui_color_value(void *instance, int kind, BYTE *color) {
+  typedef HRESULT (WINAPI *ReadGlass)(DWORD *, BOOL *);
+  HIGHCONTRASTW contrast = {sizeof(HIGHCONTRASTW)};
+  DWORD glass; BOOL opaque; HMODULE module; ReadGlass read_glass;
+  if (!color) return E_POINTER;
+  if (kind >= 2 && kind <= 8 && SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0)
+      && !(contrast.dwFlags & HCF_HIGHCONTRASTON) && (module = GetModuleHandleW(L"dwmapi.dll"))
+      && (read_glass = (ReadGlass)GetProcAddress(module, "DwmGetColorizationColor")) && SUCCEEDED(read_glass(&glass, &opaque))) {
+    int shade = kind - 5;
+    color[0] = 255;
+    for (int channel = 0; channel < 3; channel++) {
+      int value = (glass >> (16 - channel * 8)) & 255;
+      color[channel+1] = (BYTE)(shade < 0 ? value + value * shade / 6 : value + (255-value) * shade / 6);
+    }
+    return S_OK;
+  }
+  return original_ui_color(instance, kind, color);
+}
+static HRESULT WINAPI ui_animations_enabled(void *instance, BYTE *enabled) {
+  BOOL animate = FALSE;
+  if (!enabled) return E_POINTER;
+  *enabled = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate;
+  return S_OK;
+}
+static void uisettings_patch(void *instance) {
+  static const GUID settings = {0x85361600,0x1c63,0x4627,{0xbc,0xb1,0x3a,0x89,0xe0,0xbc,0x9c,0x55}};
+  static const GUID settings3 = {0x03021BE4,0x5254,0x4781,{0x81,0x94,0x51,0x68,0xF7,0xD0,0x6D,0x7B}};
+  void *p = NULL;
+  if (SUCCEEDED(((IUnknown *)instance)->lpVtbl->QueryInterface((IUnknown *)instance, &settings, &p)) && p) {
+    void **table = *(void ***)p; DWORD protection;
+    AcquireSRWLockExclusive(&accent_patch_lock);
+    if (table[12] != (void *)ui_animations_enabled && VirtualProtect(&table[12], sizeof(void *), PAGE_READWRITE, &protection)) {
+      InterlockedExchangePointer(&table[12], (void *)ui_animations_enabled);
+      VirtualProtect(&table[12], sizeof(void *), protection, &protection);
+    }
+    ReleaseSRWLockExclusive(&accent_patch_lock);
+    ((IUnknown *)p)->lpVtbl->Release((IUnknown *)p); p = NULL;
+  }
+  if (SUCCEEDED(((IUnknown *)instance)->lpVtbl->QueryInterface((IUnknown *)instance, &settings3, &p)) && p) {
+    void **table = *(void ***)p; DWORD protection;
+    AcquireSRWLockExclusive(&accent_patch_lock);
+    if (!original_ui_color && VirtualProtect(&table[6], sizeof(void *), PAGE_READWRITE, &protection)) {
+      original_ui_color = (HRESULT (WINAPI *)(void *, int, BYTE *))table[6];
+      InterlockedExchangePointer(&table[6], (void *)ui_color_value);
+      VirtualProtect(&table[6], sizeof(void *), protection, &protection);
+    }
+    ReleaseSRWLockExclusive(&accent_patch_lock);
+    ((IUnknown *)p)->lpVtbl->Release((IUnknown *)p); p = NULL;
+  }
+}
 static HRESULT WINAPI bi_getclassname(void *t, void **hs);
 static HRESULT WINAPI bi_activate(void *t, void **o) { (void)t; if (o) *o = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI bi_qi(void *t, REFIID iid, void **o);
@@ -170,7 +222,9 @@ __declspec(dllexport) HRESULT WINAPI RoActivateInstance(void *hs, void **inst) {
   void *f = NULL; HRESULT hr; if (!inst) return E_INVALIDARG; *inst = NULL;
   hr = get_factory(hs, &f);
   { static int trace = -1; if (trace < 0) trace = GetEnvironmentVariableA("WXR_LOGACT", NULL, 0) ? 1 : 0; if (trace) { slog("[rgaf] RoActivateInstance %ls -> factory 0x%08lX", p_raw(hs, NULL), (unsigned long)hr); } }
-  if (SUCCEEDED(hr) && f) { void **vt = *(void ***)f; HRESULT (WINAPI *act)(void *, void **) = (void *)vt[6]; ULONG (WINAPI *rel)(void *) = (void *)vt[2]; hr = act(f, inst); rel(f); return hr; }
+  if (SUCCEEDED(hr) && f) { void **vt = *(void ***)f; HRESULT (WINAPI *act)(void *, void **) = (void *)vt[6]; ULONG (WINAPI *rel)(void *) = (void *)vt[2]; hr = act(f, inst); rel(f);
+    if (SUCCEEDED(hr) && *inst && !lstrcmpW(p_raw(hs, NULL), L"Windows.UI.ViewManagement.UISettings")) uisettings_patch(*inst);
+    return hr; }
   /* the host (KxCom) as for RoGetActivationFactory: it says S_OK for classes it does not have, with no instance - App Installer's
      XmlDocument came back NULL and was dereferenced (AV). Success without an instance = class not registered; logged. */
   { static PRoAct h; if (!h) { HMODULE m = LoadLibraryA("api-ms-win-core-winrt-l1-1-0.dll"); if (m) h = (PRoAct)GetProcAddress(m, "RoActivateInstance"); }

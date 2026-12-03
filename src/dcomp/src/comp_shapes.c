@@ -1,6 +1,7 @@
 /* comp_shapes.c - ShapeVisual, shapes, geometries, CompositionPath, geometric clip, shape / dash collections */
 #include "comp_types.h"
 #include <d2d1.h>
+#include "path_ops.h"
 #define CI_(i, m) CI_##i##_##m
 #define IID_(n) IID_Windows_UI_Composition_##n
 
@@ -153,6 +154,19 @@ typedef struct GSInteropVtbl { HRESULT (STDMETHODCALLTYPE *QueryInterface)(void 
     HRESULT (STDMETHODCALLTYPE *GetGeometry)(void *, ID2D1Geometry **); HRESULT (STDMETHODCALLTYPE *TryGetGeometryUsingFactory)(void *, ID2D1Factory *, ID2D1Geometry **); } GSInteropVtbl;
 typedef struct GSInterop { const GSInteropVtbl *lpVtbl; } GSInterop;
 static void path_destroy(CObj *o) { CPath *p = (CPath *)o; if (p->geo) ID2D1PathGeometry_Release((ID2D1PathGeometry *)p->geo); }
+void comp_path_sample(PathGeo *target,CObj *from,CObj *to,float progress) {
+    CObj *result = progress>=1 ? to : from;
+    if (from && to && from!=to && progress>0 && progress<1) {
+        ID2D1PathGeometry *sample=path_morph(comp_d2d_factory(),((CPath *)from)->geo,((CPath *)to)->geo,progress);
+        if (sample) {
+            result=comp_new(CLS_CompositionPath,NULL);
+            if (!result) { ID2D1PathGeometry_Release(sample); return; }
+            ((CPath *)result)->geo=sample;
+            comp_assign(&target->path,result); comp_release(result); INVALIDATE((CObj *)target); return;
+        }
+    }
+    if (target->path!=result) { comp_assign(&target->path,result); INVALIDATE((CObj *)target); }
+}
 HRESULT STDMETHODCALLTYPE CI_(ICompositionPathFactory, Create)(W(ICompositionPathFactory) *This, Windows_Graphics_IGeometrySource2D *src, W(ICompositionPath) **r)
 {
     GSInterop *in = NULL; ID2D1Geometry *g = NULL; ID2D1Factory *f = comp_d2d_factory(); HRESULT hr; CPath *p; ID2D1PathGeometry *pg = NULL; ID2D1GeometrySink *sink = NULL;

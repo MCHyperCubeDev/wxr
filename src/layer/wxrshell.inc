@@ -366,9 +366,18 @@ static HRESULT WINAPI nv_size_max(void *t, float *v) { (void)t; if (!v) return E
 static HRESULT WINAPI nv_size_zero(void *t, float *v) { (void)t; if (!v) return E_POINTER; v[0] = 0; v[1] = 0; return S_OK; }
 static HRESULT WINAPI nv_guid0(void *t, GUID *v) { (void)t; if (!v) return E_POINTER; memset(v, 0, 16); return S_OK; }
 static HWND g_hosted_wnd;
+static BOOL wxr_titlebar_host_visible(void) {
+  return g_hosted_wnd && IsWindowVisible(g_hosted_wnd) && !IsIconic(g_hosted_wnd);
+}
 static void view_size(float *w, float *h) { RECT rc; if (g_hosted_wnd && GetClientRect(g_hosted_wnd, &rc) && rc.right > 0 && rc.bottom > 0) { *w = (float)rc.right; *h = (float)rc.bottom; } else { *w = 1280; *h = 800; } }
-static HRESULT WINAPI nv_rect(void *t, float *v) { (void)t; if (!v) return E_POINTER; v[0] = v[1] = 0; view_size(&v[2], &v[3]); return S_OK; }
-static HRESULT WINAPI nv_viewbounds(void *t, int *v) { float w, h; (void)t; if (!v) return E_POINTER; memset(v, 0, 36); view_size(&w, &h); v[0] = (int)w; v[1] = (int)h; return S_OK; }
+static HRESULT WINAPI nv_rect(void *t, float *v) {
+  (void)t; if (!v) return E_POINTER; v[0] = v[1] = 0; view_size(&v[2], &v[3]);
+  slog("[dpi-size] NavigationClient.VisibleBounds -> %gx%g", v[2], v[3]);
+  return S_OK; }
+static HRESULT WINAPI nv_viewbounds(void *t, int *v) {
+  float w, h; (void)t; if (!v) return E_POINTER; memset(v, 0, 36); view_size(&w, &h); v[0] = (int)w; v[1] = (int)h;
+  slog("[dpi-size] NavigationClient.ViewBounds -> %dx%d", v[0], v[1]);
+  return S_OK; }
 static HRESULT WINAPI nv_activate(void *t, void *window) {
   (void)t; slog("[shell] NavigationClient::OnActivateWindow(%p)", window);
   if (g_hosted_wnd) { SendMessageW(g_hosted_wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_INITIALIZE, 0), 0); PostMessageW(g_hosted_wnd, WM_APP + 0x270, 0, 0); }
@@ -478,14 +487,28 @@ static HRESULT WINAPI wa_null_hs(void *i, void **v) { (void)i; *v = NULL; return
 static float wa_scale(HWND h) { HDC dc = GetDC(NULL); int dpi = 96; (void)h; if (dc) { dpi = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL, dc); } return dpi / 96.0f; }
 static volatile float g_sh_min_w, g_sh_min_h;   /* app's SetPreferredMinSize, DIPs (enforced by sh_frame_subclass) */
 static int wa_client_dips(WinAdapter *a, float *x, float *y, float *w, float *h) { RECT rc; POINT o = {0, 0}; float s = wa_scale(a->hwnd); if (!a->hwnd || !GetClientRect(a->hwnd, &rc)) return 0;
-  ClientToScreen(a->hwnd, &o); *x = o.x / s; *y = o.y / s; *w = (rc.right - rc.left) / s; *h = (rc.bottom - rc.top) / s; return 1; }
-static HRESULT WINAPI wa_w_logical_size(void *i, VSize *v) { float x, y; if (!wa_client_dips(WA_FROM(i, vt_window), &x, &y, &v->w, &v->h)) return E_FAIL; return S_OK; }
+  ClientToScreen(a->hwnd, &o); *x = o.x / s; *y = o.y / s; *w = (rc.right - rc.left) / s; *h = (rc.bottom - rc.top) / s;
+  slog("[dpi-size] WindowClient client=(%ld,%ld,%ld,%ld) screen=(%ld,%ld) scale=%g -> screen-dip=(%g,%g) size-dip=%gx%g",
+       rc.left, rc.top, rc.right, rc.bottom, o.x, o.y, s, *x, *y, *w, *h);
+  return 1; }
+static HRESULT WINAPI wa_w_logical_size(void *i, VSize *v) { float x, y; if (!wa_client_dips(WA_FROM(i, vt_window), &x, &y, &v->w, &v->h)) return E_FAIL;
+  slog("[dpi-size] WindowClient.LogicalSize -> %gx%g", v->w, v->h);
+  return S_OK; }
 /* VisibleBounds in the same space XAML uses for the window content: origin 0,0. With the client area's screen position here, XAML
    constrained every in-window popup (flyouts, context menus) to a rectangle offset by the window's screen position, so they were placed
    outside the window and culled (visible only with the window at the screen's top-left corner). */
 static HRESULT WINAPI wa_w_visible_bounds(void *i, float *r)
-{ if (!wa_client_dips(WA_FROM(i, vt_window), &r[0], &r[1], &r[2], &r[3])) return E_FAIL;
+{
+  /* XAML 19041's window layer treats this rect as physical client pixels and
+     converts it to layout DIPs itself. Returning DIPs here applies the system
+     scale twice. Keep the origin relative to the client so popups stay in-window. */
+  float w, h;
+  (void)i;
+  view_size(&w, &h);
   r[0] = r[1] = 0.0f;
+  r[2] = w;
+  r[3] = h;
+  slog("[dpi-size] WindowClient.VisibleBounds -> (%g,%g,%g,%g)", r[0], r[1], r[2], r[3]);
   return S_OK; }
 static HRESULT WINAPI wa_w_is_visible(void *i, unsigned char *v) { WinAdapter *a = WA_FROM(i, vt_window); *v = a->hwnd && IsWindowVisible(a->hwnd); return S_OK; }
 static HRESULT WINAPI wa_w_is_minimized(void *i, unsigned char *v) { WinAdapter *a = WA_FROM(i, vt_window); *v = a->hwnd && IsIconic(a->hwnd); return S_OK; }
@@ -517,7 +540,7 @@ static const void *wa_disp_vt[24]; static const void *wa_disp_obj = wa_disp_vt;
 static int wa_disp_orient(void) { int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN); return w >= h ? 1 : 2; }   /* Landscape / Portrait */
 static HRESULT WINAPI wa_d_orient(void *i, int *v) { (void)i; *v = wa_disp_orient(); return S_OK; }
 static HRESULT WINAPI wa_d_put(void *i, int v) { (void)i; (void)v; return S_OK; }
-static HRESULT WINAPI wa_d_scale(void *i, float *v) { (void)i; *v = wa_scale(NULL); return S_OK; }
+static HRESULT WINAPI wa_d_scale(void *i, float *v) { (void)i; *v = wa_scale(NULL); slog("[dpi-size] DisplayClient.Scale -> %g", *v); return S_OK; }
 #define WA_DREF(n) static HRESULT WINAPI wa_d_##n(void *i) { (void)i; return wa_refused_log("DisplayClientAdapter slot " #n); }
 WA_DREF(9) WA_DREF(14) WA_DREF(15) WA_DREF(16) WA_DREF(17) WA_DREF(18) WA_DREF(19) WA_DREF(20) WA_DREF(21) WA_DREF(22) WA_DREF(23)
 static HRESULT WINAPI wa_get_display(void *i, void **o) { (void)i; wa_vt_init(); *o = &wa_disp_obj; return S_OK; }
@@ -526,6 +549,22 @@ static HRESULT WINAPI wa_get_display(void *i, void **o) { (void)i; wa_vt_init();
    NavigationView (Calculator's mode header row) laid its header out ~80 px too low. Our window keeps Win7's own frame and caption buttons
    outside the client area, so the extended title bar is 32 DIPs with no overlay. Other slots (colours, events) succeed and write nothing. */
 static const void *wa_tb_vt[64]; static const void *wa_tb_obj = wa_tb_vt;
+static BOOL g_sh_title_extended;
+static void wxr_titlebar_set_extended(BOOL extended) {
+  if (g_sh_title_extended == extended) return;
+  g_sh_title_extended = extended;
+  slog("[caption] ExtendViewIntoTitleBar=%u hwnd=%p", extended, (void *)g_hosted_wnd);
+  if (g_hosted_wnd) PostMessageW(g_hosted_wnd, WM_APP + 0x273, extended, 0);
+}
+static HRESULT WINAPI wa_tb_get_extend(void *instance, unsigned char *value) {
+  if (!value) return E_POINTER;
+  *value = g_sh_title_extended;
+  return S_OK;
+}
+static HRESULT WINAPI wa_tb_put_extend(void *instance, unsigned char value) {
+  wxr_titlebar_set_extended(value != 0);
+  return S_OK;
+}
 static HRESULT WINAPI wa_tb_height(void *i, double *v) { (void)i; if (v) *v = 32.0; return S_OK; }
 static HRESULT WINAPI wa_tb_zero(void *i, double *v) { (void)i; if (v) *v = 0.0; return S_OK; }
 static HRESULT WINAPI wa_tb_visible(void *i, unsigned char *v) { (void)i; if (v) *v = 1; return S_OK; }
@@ -566,6 +605,7 @@ static void wa_vt_init(void) {
   for (k = 40; k < 58; k += 2) { wa_window_vt[k] = wa_event_add; wa_window_vt[k + 1] = wa_event_remove; }
   for (k = 3; k < 64; k++) wa_tb_vt[k] = wa_ok; wa_tb_vt[0] = wa_sn_qi; wa_tb_vt[1] = wa_sn_ref; wa_tb_vt[2] = wa_sn_ref;
   wa_tb_vt[25] = wa_tb_height; wa_tb_vt[34] = wa_tb_visible; wa_tb_vt[37] = wa_tb_zero; wa_tb_vt[38] = wa_tb_zero;
+  wa_tb_vt[21] = wa_tb_get_extend; wa_tb_vt[22] = wa_tb_put_extend;
   for (k = 3; k < 24; k++) wa_holo_vt[k] = wa_ho_any; wa_holo_vt[0] = wa_sn_qi; wa_holo_vt[1] = wa_sn_ref; wa_holo_vt[2] = wa_sn_ref;
   { static const void *const d[24] = { wa_sn_qi, wa_sn_ref, wa_sn_ref, wa_zero_i32, wa_d_put, wa_d_orient, wa_d_orient, wa_d_scale, wa_d_scale, wa_d_9, wa_event_add, wa_event_remove,
       wa_event_add, wa_event_remove, wa_d_14, wa_d_15, wa_d_16, wa_d_17, wa_d_18, wa_d_19, wa_d_20, wa_d_21, wa_d_22, wa_d_23 }; memcpy(wa_disp_vt, d, sizeof d); }
@@ -664,10 +704,228 @@ static void sh_place_default(HWND h, float minw, float minh) {
   x = wk.left + ((wk.right - wk.left) - (rc.right - rc.left)) / 2; y = wk.top + ((wk.bottom - wk.top) - (rc.bottom - rc.top)) / 2;
   SetWindowPos(h, NULL, x, y, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
   slog("[shell] first-launch window size %gx%g DIP (app minimum %gx%g)", w, hh, minw, minh); }
+static BOOL CALLBACK sh_notify_accent_window(HWND window, LPARAM process) {
+  DWORD owner = 0;
+  GetWindowThreadProcessId(window, &owner);
+  if (owner == (DWORD)process) PostMessageW(window, WM_THEMECHANGED, 0, 0);
+  return TRUE;
+}
+static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
+static void sh_fit_caption_content(HWND window, HWND content) {
+  typedef HRESULT (WINAPI *QueryFrame)(HWND,DWORD,void *,DWORD);
+  HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
+  QueryFrame query = dwm ? (QueryFrame)GetProcAddress(dwm,"DwmGetWindowAttribute") : NULL;
+  RECT client, frame, buttons;
+  RECT current;
+  POINT origin = {0,0};
+  POINT parent_origin = {0,0};
+  if (!GetClientRect(window,&client)) return;
+  if (!GetClientRect(content,&current)) return;
+  ClientToScreen(content,&origin);
+  ClientToScreen(window,&parent_origin);
+  if (current.right != client.right || current.bottom != client.bottom ||
+      origin.x != parent_origin.x || origin.y != parent_origin.y)
+    SetWindowPos(content,NULL,0,0,client.right,client.bottom,SWP_NOZORDER|SWP_NOACTIVATE);
+  origin.x = origin.y = 0;
+  if (query && SUCCEEDED(query(window,5,&buttons,sizeof buttons)) &&
+      GetWindowRect(window,&frame) && ClientToScreen(content,&origin)) {
+    HRGN region = CreateRectRgn(0,0,client.right,client.bottom);
+    HRGN excluded;
+    HRGN previous = CreateRectRgn(0,0,0,0);
+    OffsetRect(&buttons,frame.left-origin.x,frame.top-origin.y);
+    excluded = CreateRectRgn(buttons.left,buttons.top,buttons.right,buttons.bottom);
+    if (region && excluded && CombineRgn(region,region,excluded,RGN_DIFF) != ERROR) {
+      BOOL unchanged = previous && GetWindowRgn(content,previous) != ERROR && EqualRgn(previous,region);
+      if (!unchanged && SetWindowRgn(content,region,TRUE)) {
+        region = NULL;
+        RedrawWindow(window,&buttons,NULL,RDW_INVALIDATE|RDW_FRAME|RDW_NOCHILDREN);
+      }
+    }
+    if (previous) DeleteObject(previous);
+    if (excluded) DeleteObject(excluded);
+    if (region) DeleteObject(region);
+  }
+}
+static LRESULT CALLBACK sh_caption_host_proc(HWND window, UINT message, WPARAM parameter, LPARAM data) {
+  HWND content = (HWND)GetWindowLongPtrW(window,GWLP_USERDATA);
+  if (message == WM_NCCREATE) {
+    content = (HWND)((CREATESTRUCTW *)data)->lpCreateParams;
+    SetWindowLongPtrW(window,GWLP_USERDATA,(LONG_PTR)content);
+  }
+  if (message == WM_SIZE && content && GetParent(content) == window && parameter != SIZE_MINIMIZED)
+    sh_fit_caption_content(window,content);
+  if (message == WM_PAINT) {
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(window,&paint);
+    if (dc) FillRect(dc,&paint.rcPaint,(HBRUSH)GetStockObject(BLACK_BRUSH));
+    EndPaint(window,&paint);
+    return 0;
+  }
+  if (message == WM_ACTIVATE && content) SendMessageW(content,message,parameter,data);
+  if (content && (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED || message == WM_DWMCOMPOSITIONCHANGED))
+    SendMessageW(content,message,parameter,data);
+  if (message == WM_SETFOCUS && content) SetFocus(content);
+  if (message == WM_CLOSE && content) {
+    SendMessageW(content,WM_CLOSE,0,0);
+    if (IsWindow(window)) DestroyWindow(window);
+    return 0;
+  }
+  if (message == WM_DESTROY) PostQuitMessage(0);
+  return DefWindowProcW(window,message,parameter,data);
+}
+static HWND sh_caption_host(HWND content) {
+  HWND existing = (HWND)GetPropW(content,L"WXR.CaptionHost");
+  WNDCLASSW window_class;
+  RECT bounds;
+  WCHAR title[256];
+  LONG_PTR style;
+  HWND window;
+  if (existing) return existing;
+  if (!GetWindowRect(content,&bounds)) return NULL;
+  memset(&window_class,0,sizeof window_class);
+  window_class.lpfnWndProc = sh_caption_host_proc;
+  window_class.hInstance = g_wxr_self;
+  window_class.hCursor = LoadCursorW(NULL,(LPCWSTR)IDC_ARROW);
+  window_class.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+  window_class.lpszClassName = L"WXR.ApplicationFrame";
+  RegisterClassW(&window_class);
+  GetWindowTextW(content,title,256);
+  style = GetWindowLongPtrW(content,GWL_STYLE);
+  window = CreateWindowExW(WS_EX_APPWINDOW,L"WXR.ApplicationFrame",title,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+    bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,NULL,NULL,g_wxr_self,content);
+  if (!window) return NULL;
+  SetPropW(content,L"WXR.CaptionHost",window);
+  SetPropW(window,L"WXR.CoreWindow",content);
+  SetWindowSubclass(content,sh_frame_subclass,1,0);
+  SetWindowLongPtrW(content,GWL_STYLE,(style & ~(WS_OVERLAPPEDWINDOW|WS_POPUP|WS_MAXIMIZE|WS_MINIMIZE))|WS_CHILD|WS_VISIBLE);
+  SetWindowLongPtrW(content,GWL_EXSTYLE,GetWindowLongPtrW(content,GWL_EXSTYLE)&~(WS_EX_APPWINDOW|WS_EX_WINDOWEDGE|WS_EX_LAYERED));
+  SetParent(content,window);
+  wxr_window_decorate(window);
+  ShowWindow(window,(style & WS_MAXIMIZE) ? SW_MAXIMIZE : SW_SHOW);
+  return window;
+}
+static void sh_refresh_caption(HWND window) {
+  typedef HRESULT (WINAPI *ExtendFrame)(HWND,const RECT *);
+  typedef HRESULT (WINAPI *SetFrameAttribute)(HWND,DWORD,const void *,DWORD);
+  HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+  ExtendFrame extend = dwm ? (ExtendFrame)GetProcAddress(dwm,"DwmExtendFrameIntoClientArea") : NULL;
+  SetFrameAttribute attribute = dwm ? (SetFrameAttribute)GetProcAddress(dwm,"DwmSetWindowAttribute") : NULL;
+  RECT glass = {0,0,(LONG)(32 * wa_scale(window)),0};
+  int native_rendering = 2;
+  if (attribute) attribute(window,2,&native_rendering,sizeof native_rendering);
+  SetWindowPos(window,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+  if (extend) extend(window,&glass);
+  { HWND content = (HWND)GetPropW(window,L"WXR.CoreWindow");
+    if (content) sh_fit_caption_content(window,content);
+  }
+  if (dwm) FreeLibrary(dwm);
+  RedrawWindow(window,NULL,NULL,RDW_INVALIDATE|RDW_FRAME|RDW_ALLCHILDREN);
+}
+static void sh_apply_titlebar(HWND window, BOOL extended) {
+  typedef HRESULT (WINAPI *ThemeAttr)(HWND,int,void *,DWORD);
+  HMODULE theme = GetModuleHandleW(L"uxtheme.dll");
+  ThemeAttr attr = theme ? (ThemeAttr)GetProcAddress(theme,"SetWindowThemeAttribute") : NULL;
+  DWORD options[2] = {extended ? 3 : 0,3};
+  HWND content = window;
+  if (extended) {
+    window = sh_caption_host(content);
+    if (!window) return;
+    SetPropW(content,L"WXR.NativeCaptionOverlay",(HANDLE)1);
+  } else if (GetPropW(content,L"WXR.CaptionHost")) {
+    window = (HWND)GetPropW(content,L"WXR.CaptionHost");
+    RemovePropW(content,L"WXR.NativeCaptionOverlay");
+  }
+  if (attr) attr(window,1,options,sizeof options);
+  if (extended) SetPropW(window,L"WXR.NativeCaptionOverlay",(HANDLE)1);
+  else RemovePropW(window,L"WXR.NativeCaptionOverlay");
+  SetWindowSubclass(window,sh_frame_subclass,1,extended);
+  sh_refresh_caption(window);
+}
 static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
 {
   (void)id; (void)ref;
+  { HWND host = (HWND)GetPropW(h,L"WXR.CaptionHost");
+    if (host && msg == WM_SETTEXT) SetWindowTextW(host,(LPCWSTR)lp);
+    if (host && msg == WM_NCHITTEST) {
+      LRESULT hit = SendMessageW(host,msg,wp,lp);
+      if (hit != HTCLIENT) return HTTRANSPARENT;
+    }
+    if (host && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)) {
+      POINT point = {(short)LOWORD(lp),(short)HIWORD(lp)};
+      ClientToScreen(h,&point);
+      LPARAM screen_position = MAKELPARAM((short)point.x,(short)point.y);
+      LRESULT hit = SendMessageW(host,WM_NCHITTEST,0,screen_position);
+      if (hit != HTCLIENT)
+        return SendMessageW(host,msg == WM_LBUTTONDOWN ? WM_NCLBUTTONDOWN : WM_NCLBUTTONDBLCLK,hit,screen_position);
+    }
+  }
+  if (msg == WM_APP + 0x273) { sh_apply_titlebar(h,wp != 0); return 0; }
+  if (msg == WM_APP + 0x274) { if (ref) sh_refresh_caption(h); return 0; }
+  if (msg == WM_APP + 0x275) {
+    HWND content = (HWND)GetPropW(h,L"WXR.CoreWindow");
+    if (ref && content) sh_fit_caption_content(h,content);
+    return 0;
+  }
+  if (ref) {
+    if (msg == WM_SIZE && wp != SIZE_MINIMIZED) PostMessageW(h,WM_APP + 0x275,0,0);
+    if (msg == WM_THEMECHANGED || msg == WM_DWMCOMPOSITIONCHANGED || msg == WM_ACTIVATE)
+      PostMessageW(h,WM_APP + 0x274,0,0);
+    if (msg == WM_NCCALCSIZE && wp) {
+      RECT *bounds = (RECT *)lp;
+      if (IsZoomed(h)) {
+        int horizontal = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+        int vertical = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+        InflateRect(bounds,-horizontal,-vertical);
+      }
+      return 0;
+    }
+    typedef BOOL (WINAPI *DwmProc)(HWND,UINT,WPARAM,LPARAM,LRESULT *);
+    static DwmProc dwm;
+    LRESULT native_result = 0;
+    if (!dwm) dwm = (DwmProc)GetProcAddress(GetModuleHandleW(L"dwmapi.dll"), "DwmDefWindowProc");
+    if (dwm && dwm(h,msg,wp,lp,&native_result)) return native_result;
+    switch (msg) {
+      case WM_NCPAINT: case WM_NCACTIVATE:
+      case WM_NCMOUSEMOVE: case WM_NCMOUSELEAVE:
+      case WM_NCLBUTTONDOWN: case WM_NCLBUTTONUP: case WM_NCLBUTTONDBLCLK:
+      case WM_NCRBUTTONDOWN: case WM_NCRBUTTONUP: case WM_NCRBUTTONDBLCLK:
+      case WM_SYSCOMMAND:
+        return DefWindowProcW(h,msg,wp,lp);
+    }
+    if (msg == WM_NCHITTEST) {
+      LRESULT hit = 0;
+      if (!IsZoomed(h)) {
+        RECT frame;
+        if (GetWindowRect(h,&frame)) {
+          int horizontal = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+          int vertical = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+          int pointer_x = (short)LOWORD(lp), pointer_y = (short)HIWORD(lp);
+          BOOL left = pointer_x < frame.left + horizontal;
+          BOOL right = pointer_x >= frame.right - horizontal;
+          BOOL top = pointer_y < frame.top + vertical;
+          BOOL bottom = pointer_y >= frame.bottom - vertical;
+          if (top && left) return HTTOPLEFT;
+          if (top && right) return HTTOPRIGHT;
+          if (bottom && left) return HTBOTTOMLEFT;
+          if (bottom && right) return HTBOTTOMRIGHT;
+          if (left) return HTLEFT;
+          if (right) return HTRIGHT;
+          if (top) return HTTOP;
+          if (bottom) return HTBOTTOM;
+        }
+      }
+      hit = DefWindowProcW(h,msg,wp,lp);
+      if (hit == HTCLIENT || hit == HTCAPTION) {
+        POINT point = {(short)LOWORD(lp),(short)HIWORD(lp)};
+        ScreenToClient(h,&point);
+        if (point.y >= 0 && point.y < (int)(32 * wa_scale(h))) return point.x < (int)(48 * wa_scale(h)) ? HTCLIENT : HTCAPTION;
+      }
+      return hit;
+    }
+  }
   if (g_wxr_on) {
+    if (msg == WM_DWMCOLORIZATIONCOLORCHANGED)
+      EnumWindows(sh_notify_accent_window, (LPARAM)GetCurrentProcessId());
     if (msg == WM_SIZE || msg == WM_MOVE) wxr_splash_resize(h);
     if (msg == WM_EXITSIZEMOVE) { g_sh_placed = 1; sh_place_save(h); }
     else if (msg == WM_SIZE && (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) && IsWindowVisible(h) && g_sh_placed) sh_place_save(h);
@@ -701,6 +959,7 @@ static HRESULT WINAPI wfa_create_core_window(void *i, void *title, void **window
       if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wk, 0)) { if (rc.right - rc.left > wk.right - wk.left) { rc.left = 0; rc.right = wk.right - wk.left; } if (rc.bottom - rc.top > wk.bottom - wk.top) { rc.top = 0; rc.bottom = wk.bottom - wk.top; } x = wk.left + ((wk.right - wk.left) - (rc.right - rc.left)) / 2; y = wk.top + ((wk.bottom - wk.top) - (rc.bottom - rc.top)) / 2; if (x < wk.left) x = wk.left; if (y < wk.top) y = wk.top; }
       SetWindowPos(h, NULL, x, y, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
       SetWindowSubclass(h, sh_frame_subclass, 1, 0);
+      if (g_wxr_on && g_sh_title_extended) sh_apply_titlebar(h,TRUE);
       wxr_window_decorate(h);   /* name, icon, taskbar identity from the shell data (wxr sync); WXR_WINDOW_TITLE overrides the name */
       g_hosted_wnd = h;
       if (g_wxr_on) wxr_splash_create(h);   /* WXR: the manifest's splash screen until the first frame */

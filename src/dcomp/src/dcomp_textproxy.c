@@ -77,10 +77,13 @@ static void cpu_glyph_run(ID2D1DeviceContext *dc, D2D1_POINT_2F org, const void 
           typedef struct { void *face; float em; UINT32 n; const UINT16 *idx; } GRHead_; const GRHead_ *g = (const GRHead_ *)run;
           if (InterlockedIncrement(&nlog) <= 8) comp_log("text proxy: glyph run %ux%u at (%ld,%ld) em %.1f glyphs %u first %u, coverage %s\n", w, h, b.left, b.top, g->em, g->n, g->n ? g->idx[0] : 0, i < w * h ? "yes" : "none"); }
         sz.width = w; sz.height = h; memset(&bp, 0, sizeof bp); bp.pixelFormat.format = DXGI_FORMAT_A8_UNORM; bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-        DCB_(GetDpi, dc, &bp.dpiX, &bp.dpiY);
+        /* The masks are allocated at their final scaled pixel size.  Win7's D2D surface path reports
+           the session DPI but resolves explicit destination rectangles in target pixels; turning the
+           bounds back into DIPs here shrinks every mask by 96/DPI (2/3 at 150%).  Keep one pixel of
+           mask at one destination unit so DWrite's transform remains the only scale operation. */
+        bp.dpiX = bp.dpiY = 96.0f;
         if (SUCCEEDED(DCB_(CreateBitmap, dc, sz, buf, w, &bp, &bmp))) {
-            float sx = bp.dpiX > 0 ? 96.0f / bp.dpiX : 1.0f, sy = bp.dpiY > 0 ? 96.0f / bp.dpiY : 1.0f;   /* device pixels -> DIPs */
-            dst.left = b.left * sx; dst.top = b.top * sy; dst.right = b.right * sx; dst.bottom = b.bottom * sy;
+            dst.left = (float)b.left; dst.top = (float)b.top; dst.right = (float)b.right; dst.bottom = (float)b.bottom;
             aa = DCB_(GetAntialiasMode, dc); DCB_SetTransform(dc, &id); DCB_SetAntialiasMode(dc, D2D1_ANTIALIAS_MODE_ALIASED);
             {   /* XAML's brush can come from another D2D factory than this context (Clock's A8 text surfaces: EndDraw failed with
                    D2DERR_WRONG_FACTORY and XAML fail-fast). A solid colour brush is re-made on this context, same colour and opacity. */

@@ -1,5 +1,6 @@
 /* comp_render.c - DesktopWindowTarget, ICompositorDesktopInterop, Direct2D 1.0 renderer, hit testing, hosting API */
 #include "dcomp_priv.h"
+#include "../../common/wxr_mica.h"
 
 #define CI_(i, m) CI_##i##_##m
 #define IID_(n) IID_Windows_UI_Composition_##n
@@ -8,10 +9,17 @@
 
 struct DTarget {
     CObj o; HWND hwnd; BOOL topmost; Visual *root; WNDPROC oldproc; BOOL subclassed; BOOL root_explicit;
-    IDXGISwapChain1 *sc; ID2D1DeviceContext *rt; ID2D1Bitmap1 *back; ID2D1SolidColorBrush *solid; UINT w, h; BOOL timer; BOOL in_paint; CView dct; double last_present_ms;
+    ID3D11Texture2D *tex, *stage; ID2D1DeviceContext *rt; ID2D1Bitmap1 *target; ID2D1SolidColorBrush *solid; UINT w, h; BOOL timer; BOOL in_paint;
+    HDC memdc; HBITMAP dib; HGDIOBJ old_dib; void *dib_bits; UINT dib_pitch; CView dct; double last_present_ms; DWORD fallback_rgb;
     D2D1_RECT_F cull;                  /* while drawing: the device rectangle anything visible must touch (target bounds narrowed by the clips above) */
 };
 static const WCHAR PROP_TARGET[] = L"wxr.comptarget";
+
+static volatile LONG wallpaper_generation;
+static DWORD mica_rgb(DTarget *t)
+{
+    return wxr_mica_rgb(t->fallback_rgb ? t->fallback_rgb : 0xF9F9F9, wallpaper_generation);
+}
 
 static ID2D1Factory *get_factory(void) { return comp_d2d_factory(); }
 HRESULT dc_snapshot_png(HWND hwnd, const WCHAR *path);
@@ -21,17 +29,69 @@ static void release_rt(DTarget *t)
 {
     if (t->solid) { ID2D1SolidColorBrush_Release(t->solid); t->solid = NULL; }
     if (t->rt) { ID2D1DeviceContext_SetTarget(t->rt, NULL); UREL(t->rt); t->rt = NULL; }
-    if (t->back) { UREL(t->back); t->back = NULL; }
-    if (t->sc) { IDXGISwapChain1_Release(t->sc); t->sc = NULL; }
+    if (t->target) { UREL(t->target); t->target = NULL; }
+    if (t->tex) { ID3D11Texture2D_Release(t->tex); t->tex = NULL; }
+    if (t->stage) { ID3D11Texture2D_Release(t->stage); t->stage = NULL; }
+    if (t->memdc) { if (t->old_dib) SelectObject(t->memdc, t->old_dib); DeleteDC(t->memdc); t->memdc = NULL; }
+    if (t->dib) { DeleteObject(t->dib); t->dib = NULL; }
+    t->old_dib = NULL; t->dib_bits = NULL; t->dib_pitch = 0;
 }
-static HRESULT bind_backbuffer(DTarget *t)
+static HRESULT create_surface(DTarget *t)
 {
-    IDXGISurface *surf = NULL; D2D1_BITMAP_PROPERTIES1 bp; HRESULT hr; D2D1_COLOR_F white = { 1, 1, 1, 1 };
-    hr = IDXGISwapChain1_GetBuffer(t->sc, 0, &IID_IDXGISurface, (void **)&surf); if (FAILED(hr)) return hr;
-    memset(&bp, 0, sizeof bp); bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE; bp.dpiX = 96; bp.dpiY = 96; bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(t->rt, surf, &bp, &t->back); IDXGISurface_Release(surf); if (FAILED(hr)) return hr;
-    ID2D1DeviceContext_SetTarget(t->rt, (void *)t->back);
-    if (!t->solid) hr = DCB_CreateSolidColorBrush(t->rt, &white, NULL, &t->solid);
+    DcDev *d = dc_dev();
+    D3D11_TEXTURE2D_DESC td;
+    IDXGISurface *surf = NULL;
+    D2D1_BITMAP_PROPERTIES1 bp;
+    BITMAPINFO bi;
+    D2D1_COLOR_F white = { 1, 1, 1, 1 };
+    HRESULT hr;
+    memset(&td, 0, sizeof td);
+    td.Width = t->w; td.Height = t->h; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    hr = ID3D11Device_CreateTexture2D(d->d3d, &td, NULL, &t->tex);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(d->d3d, &td, NULL, &t->stage);
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(t->tex, &IID_IDXGISurface, (void **)&surf);
+    if (SUCCEEDED(hr)) {
+        memset(&bp, 0, sizeof bp); bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        bp.dpiX = bp.dpiY = 96; bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+        hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(t->rt, surf, &bp, &t->target);
+    }
+    if (surf) IDXGISurface_Release(surf);
+    if (SUCCEEDED(hr)) ID2D1DeviceContext_SetTarget(t->rt, (void *)t->target);
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = (LONG)t->w; bi.bmiHeader.biHeight = -(LONG)t->h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    if (!t->memdc) t->memdc = CreateCompatibleDC(NULL);
+    if (t->memdc) t->dib = CreateDIBSection(t->memdc, &bi, DIB_RGB_COLORS, &t->dib_bits, NULL, 0);
+    if (t->dib) { t->old_dib = SelectObject(t->memdc, t->dib); t->dib_pitch = t->w * 4; }
+    if (!t->dib || !t->dib_bits) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr) && !t->solid) hr = DCB_CreateSolidColorBrush(t->rt, &white, NULL, &t->solid);
+    return hr;
+}
+static HRESULT present_gdi(DTarget *t)
+{
+    DcDev *d = dc_dev();
+    ID3D11DeviceContext *ctx = NULL;
+    D3D11_MAPPED_SUBRESOURCE map;
+    HDC dc;
+    UINT y;
+    HRESULT hr;
+    if (!d || !t->tex || !t->stage || !t->memdc || !t->dib_bits) return E_UNEXPECTED;
+    ID3D11Device_GetImmediateContext(d->d3d, &ctx);
+    if (!ctx) return E_FAIL;
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)t->stage, (ID3D11Resource *)t->tex);
+    hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)t->stage, 0, D3D11_MAP_READ, 0, &map);
+    if (SUCCEEDED(hr)) {
+        for (y = 0; y < t->h; y++) memcpy((BYTE *)t->dib_bits + y * t->dib_pitch, (BYTE *)map.pData + y * map.RowPitch, t->dib_pitch);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)t->stage, 0);
+    }
+    ID3D11DeviceContext_Release(ctx);
+    if (FAILED(hr)) return hr;
+    dc = GetDC(t->hwnd);
+    if (!dc) return HRESULT_FROM_WIN32(GetLastError());
+    if (!BitBlt(dc, 0, 0, (int)t->w, (int)t->h, t->memdc, 0, 0, SRCCOPY)) hr = HRESULT_FROM_WIN32(GetLastError());
+    ReleaseDC(t->hwnd, dc);
     return hr;
 }
 /* frame cost counters (WXR_PERFLOG=1: one line per 30 frames): what a frame drew and where its time went */
@@ -45,27 +105,19 @@ static void draw_brush_rect_(DTarget *t, CObj *b, float w, float h, float opacit
 static void brush_desc(CObj *b, char *out, size_t n);
 static BOOL ensure_rt(DTarget *t)
 {
-    RECT rc; DcDev *d; DXGI_SWAP_CHAIN_DESC1 sd; HRESULT hr;
+    RECT rc; DcDev *d; HRESULT hr;
     if (t->rt) return TRUE;
     d = dc_dev(); if (!d || !d->dxf || !IsWindow(t->hwnd)) return FALSE;
     GetClientRect(t->hwnd, &rc); t->w = (UINT)(rc.right > 0 ? rc.right : 1); t->h = (UINT)(rc.bottom > 0 ? rc.bottom : 1);
-    memset(&sd, 0, sizeof sd); sd.Width = t->w; sd.Height = t->h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 1;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD; sd.Scaling = DXGI_SCALING_STRETCH; sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;      /* Win7 platform update: bitblt model only (no flip) */
-    hr = IDXGIFactory2_CreateSwapChainForHwnd(d->dxf, (IUnknown *)d->d3d, t->hwnd, &sd, NULL, NULL, &t->sc);
-    if (FAILED(hr)) { comp_log("CreateSwapChainForHwnd failed 0x%08lX\n", (unsigned long)hr); t->sc = NULL; return FALSE; }
-    IDXGIFactory2_MakeWindowAssociation(d->dxf, t->hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     hr = ID2D1Device_CreateDeviceContext(d->d2d, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &t->rt);
-    if (SUCCEEDED(hr)) hr = bind_backbuffer(t);
-    if (FAILED(hr)) { comp_log("D2D device context / back buffer failed 0x%08lX\n", (unsigned long)hr); release_rt(t); return FALSE; }
+    if (SUCCEEDED(hr)) hr = create_surface(t);
+    if (FAILED(hr)) { comp_log("D2D/GDI target failed 0x%08lX\n", (unsigned long)hr); release_rt(t); return FALSE; }
     return TRUE;
 }
 static void resize_rt(DTarget *t, UINT w, UINT h)
 {
-    HRESULT hr; if (!t->sc || !t->rt) { t->w = w; t->h = h; return; }
-    ID2D1DeviceContext_SetTarget(t->rt, NULL); if (t->back) { UREL(t->back); t->back = NULL; }
-    hr = IDXGISwapChain1_ResizeBuffers(t->sc, 0, w, h, DXGI_FORMAT_UNKNOWN, 0); t->w = w; t->h = h;
-    if (SUCCEEDED(hr)) hr = bind_backbuffer(t);
-    if (FAILED(hr)) { comp_log("resize failed 0x%08lX, recreating\\n", (unsigned long)hr); release_rt(t); }
+    if (!t->rt) { t->w = w; t->h = h; return; }
+    release_rt(t); t->w = w; t->h = h; ensure_rt(t);
 }
 static D2D1_MATRIX_3X2_F to_d2d(Mat m) { D2D1_MATRIX_3X2_F r; r._11 = m.a; r._12 = m.b; r._21 = m.c; r._22 = m.d; r._31 = m.e; r._32 = m.f; return r; }
 static D2D1_COLOR_F to_color(Col c, float opacity) { D2D1_COLOR_F r; r.r = c.R / 255.0f; r.g = c.G / 255.0f; r.b = c.B / 255.0f; r.a = c.A / 255.0f * opacity; return r; }
@@ -86,15 +138,22 @@ static ID2D1Brush *make_brush(DTarget *t, CObj *b, float x, float y, float w, fl
         n = sc->n > 32 ? 32 : sc->n; for (i = 0; i < n; i++) sorted[i] = sc->s[i]; qsort(sorted, n, sizeof(Stop *), stop_cmp);
         for (i = 0; i < n; i++) { gs[i].position = sorted[i]->offset; gs[i].color = to_color(sorted[i]->color, opacity); }
         if (FAILED(rt->lpVtbl->Base.CreateGradientStopCollection((ID2D1RenderTarget *)rt, gs, n, D2D1_GAMMA_2_2, g->extend == 1 ? D2D1_EXTEND_MODE_WRAP : g->extend == 2 ? D2D1_EXTEND_MODE_MIRROR : D2D1_EXTEND_MODE_CLAMP, &coll))) return NULL;
-        if (g->mapping == 1) { lp.startPoint.x = g->start.X; lp.startPoint.y = g->start.Y; lp.endPoint.x = g->end.X; lp.endPoint.y = g->end.Y; }     /* Absolute */
+        if (g->mapping == Windows_UI_Composition_CompositionMappingMode_Absolute) { lp.startPoint.x = g->start.X; lp.startPoint.y = g->start.Y; lp.endPoint.x = g->end.X; lp.endPoint.y = g->end.Y; }
         else { lp.startPoint.x = x + g->start.X * w; lp.startPoint.y = y + g->start.Y * h; lp.endPoint.x = x + g->end.X * w; lp.endPoint.y = y + g->end.Y * h; } /* Relative */
-        bp.opacity = 1.0f; bp.transform._11 = 1; bp.transform._12 = 0; bp.transform._21 = 0; bp.transform._22 = 1; bp.transform._31 = 0; bp.transform._32 = 0;
+        Mat transform = {g->tm.M11, g->tm.M12, g->tm.M21, g->tm.M22, g->tm.M31, g->tm.M32};
+        transform = mat_mul(transform, mat_translate(-g->center.X, -g->center.Y));
+        transform = mat_mul(transform, mat_scale(g->scale.X, g->scale.Y));
+        if (g->rotation) transform = mat_mul(transform, mat_rotate(g->rotation));
+        transform = mat_mul(transform, mat_translate(g->center.X + g->offset.X - g->anchor.X * w,
+                                                       g->center.Y + g->offset.Y - g->anchor.Y * h));
+        bp.opacity = 1.0f; bp.transform = to_d2d(transform);
         if (SUCCEEDED(DCB_CreateLinearGradientBrush(rt, &lp, &bp, coll, &lb))) *tmp = 1;
         ID2D1GradientStopCollection_Release(coll); return (ID2D1Brush *)lb;
     }
     if (b->cls == CLS_CompositionSurfaceBrush) { void *r = comp_surface_make_brush(rt, (SBrush *)b, x, y, w, h, opacity); if (r) *tmp = 1; return (ID2D1Brush *)r; }
-    {   Col k;   /* effect brushes (acrylic): their colour layers as one solid colour, no blur (comp_effect.c) */
-        if (b->cls == CLS_CompositionEffectBrush && comp_effect_brush_color(b, &k)) { D2D1_COLOR_F c = to_color(k, opacity); ID2D1SolidColorBrush_SetColor(t->solid, &c); return (ID2D1Brush *)t->solid; } }
+    {   Col k;
+        if (b->cls == CLS_CompositionEffectBrush && comp_effect_brush_color(b, &k)) {
+            D2D1_COLOR_F c = to_color(k, opacity); ID2D1SolidColorBrush_SetColor(t->solid, &c); return (ID2D1Brush *)t->solid; } }
     { static LONG warned[CLS__COUNT]; if (!InterlockedExchange(&warned[b->cls], 1)) comp_log("render: brush class %s not drawn yet\n", g_cd[b->cls].sname); }
     return NULL;
 }
@@ -274,8 +333,37 @@ static void draw_brush_rect_(DTarget *t, CObj *b, float w, float h, float opacit
     br = make_brush(t, b, 0, 0, w, h, opacity, &tmp); if (!br) return;
     rc.left = 0; rc.top = 0; rc.right = w; rc.bottom = h; DCB_FillRectangle(t->rt, &rc, br); if (tmp) ID2D1Brush_Release(br);
 }
-static void fill_sprite(DTarget *t, Sprite *s, float w, float h, float opacity) { draw_brush_rect(t, s->brush, w, h, opacity); }
+static D2D1_RECT_F dev_bbox(const Mat *m, float l, float tp, float r, float b);
+static int covers_client(DTarget *t, const Mat *world, float w, float h)
+{
+    D2D1_RECT_F b;
+    if (!t->w || !t->h || w <= 0 || h <= 0) return 0;
+    b = dev_bbox(world, 0, 0, w, h);
+    return b.left <= 2.0f && b.top <= 2.0f && b.right >= (float)t->w - 2.0f && b.bottom >= (float)t->h - 2.0f;
+}
+static void fill_sprite(DTarget *t, Sprite *s, const Mat *world, float w, float h, float opacity)
+{
+    if (s->brush && s->brush->cls == CLS_CompositionColorBrush) {
+        Col c = ((ColorBrush *)s->brush)->color;
+        if (c.A == 255
+            && c.R == c.G && c.G == c.B
+            && (c.R == 0x2C || c.R == 0xF9 || c.R == 0xF3 || c.R == 0x20)
+            && opacity >= 0.999f && covers_client(t, world, w, h)) {
+            t->fallback_rgb = ((DWORD)c.R << 16) | ((DWORD)c.G << 8) | c.B;
+            {
+                DWORD rgb = mica_rgb(t);
+                D2D1_COLOR_F tint = { ((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, 1 };
+                D2D1_RECT_F rect = { 0, 0, w, h };
+                ID2D1SolidColorBrush_SetColor(t->solid, &tint);
+                DCB_FillRectangle(t->rt, &rect, (ID2D1Brush *)t->solid);
+                return;
+            }
+        }
+    }
+    draw_brush_rect(t, s->brush, w, h, opacity);
+}
 
+#include "path_ops.h"
 /* ---- geometry (in the geometry's own space) ---- */
 static ID2D1Geometry *geo_create(CObj *g)
 {
@@ -299,8 +387,6 @@ static ID2D1Geometry *geo_create(CObj *g)
     case CLS_CompositionPathGeometry: { PathGeo *x = (PathGeo *)g; if (x->path && ((CPath *)x->path)->geo) { r = (ID2D1Geometry *)((CPath *)x->path)->geo; ID2D1Geometry_AddRef(r); } break; }
     default: break;
     }
-    if (g->cls != CLS_CompositionPathGeometry && r && (((Geometry *)g)->trimStart != 0.0f || ((Geometry *)g)->trimEnd != 1.0f || ((Geometry *)g)->trimOffset != 0.0f)) {
-        static LONG warned; if (!InterlockedExchange(&warned, 1)) comp_log("render: geometry Trim* ignored (not implemented)\n"); }
     return r;
 }
 static D2D1_MATRIX_3X2_F id_matrix(void) { D2D1_MATRIX_3X2_F m; m._11 = 1; m._12 = 0; m._21 = 0; m._22 = 1; m._31 = 0; m._32 = 0; return m; }
@@ -323,12 +409,20 @@ static void draw_shape(DTarget *t, CObj *sh, Mat pm, float opacity)
     if (sh->cls == CLS_CompositionSpriteShape) {
         SpriteShape *s = (SpriteShape *)sh; ID2D1Geometry *g; D2D1_RECT_F bb; int tmp; ID2D1Brush *b;
         if (!s->geometry) return;
-        { Geometry *gg = (Geometry *)s->geometry; if (fabsf(gg->trimEnd - gg->trimStart) < 1e-5f) return; }   /* trimmed to nothing (partial trims are drawn whole) */
+        { Geometry *gg = (Geometry *)s->geometry; if (fabsf(gg->trimEnd - gg->trimStart) < 1e-5f) return; }
         g = geo_create(s->geometry); if (!g) return;
         g_pf.shapes++;
         DCB_SetTransform(rt, &wm);
         DCB_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (FAILED(ID2D1Geometry_GetBounds(g, NULL, &bb))) { bb.left = bb.top = 0; bb.right = bb.bottom = 1; }
+        Geometry *geometry = (Geometry *)s->geometry;
+        float span = geometry->trimEnd - geometry->trimStart;
+        if (fabsf(span) < 1.0f) {
+            ID2D1PathGeometry *portion = path_trim(get_factory(),g,geometry->trimStart+geometry->trimOffset,
+                                                   span < 0 ? span+1 : span);
+            ID2D1Geometry_Release(g); if (!portion) return;
+            g = (ID2D1Geometry *)portion;
+        }
         if (s->fill && (b = make_brush(t, s->fill, bb.left, bb.top, bb.right - bb.left, bb.bottom - bb.top, opacity, &tmp)) != NULL) {
             DCB_FillGeometry(rt, g, b, NULL); if (tmp) ID2D1Brush_Release(b); }
         if (s->stroke && s->thickness > 0.0f && (b = make_brush(t, s->stroke, bb.left, bb.top, bb.right - bb.left, bb.bottom - bb.top, opacity, &tmp)) != NULL) {
@@ -336,7 +430,9 @@ static void draw_shape(DTarget *t, CObj *sh, Mat pm, float opacity)
             sp.startCap = (D2D1_CAP_STYLE)s->startCap; sp.endCap = (D2D1_CAP_STYLE)s->endCap; sp.dashCap = (D2D1_CAP_STYLE)s->dashCap; sp.lineJoin = (D2D1_LINE_JOIN)s->lineJoin;
             sp.miterLimit = s->miter < 1.0f ? 1.0f : s->miter; sp.dashStyle = (da && da->n) ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID; sp.dashOffset = s->dashOffset;
             if (s->nonScaling) { Mat inv; (void)inv; w = s->thickness / sqrtf(fabsf(world.a * world.d - world.b * world.c) > 1e-12f ? fabsf(world.a * world.d - world.b * world.c) : 1.0f); }
-            if (f) ID2D1Factory_CreateStrokeStyle(f, &sp, (da && da->n) ? da->v : NULL, (da && da->n) ? da->n : 0, &ss);
+            const float *pattern = da && da->n ? da->v : NULL;
+            UINT32 count = pattern ? da->n : 0;
+            if (f) ID2D1Factory_CreateStrokeStyle(f, &sp, pattern, count, &ss);
             DCB_DrawGeometry(rt, g, b, w, ss); if (ss) ID2D1StrokeStyle_Release(ss); if (tmp) ID2D1Brush_Release(b);
         }
         ID2D1Geometry_Release(g);
@@ -443,7 +539,7 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
         DCB_SetTransform(rt, &wm);
         DCB_SetAntialiasMode(rt, v->borderMode == Windows_UI_Composition_CompositionBorderMode_Hard ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (((Sprite *)v)->brush) g_pf.sprites++;
-        fill_sprite(t, (Sprite *)v, ew, eh, op);
+        fill_sprite(t, (Sprite *)v, &world, ew, eh, op);
     }
     if (self && v->o.cls == CLS_ShapeVisual) {
         PCol *pc = (PCol *)((ShapeVisual *)v)->shapes; UINT32 k; PF_T0; if (pc) for (k = 0; k < pc->n; k++) draw_shape(t, pc->s[k], world, op); PF_T1(ms_shape);
@@ -519,9 +615,15 @@ static void draw_scene(DTarget *t, ID2D1DeviceContext *dc, UINT w, UINT h)
     D2D1_COLOR_F clear = { 0, 0, 0, 1 }; D2D1_MATRIX_3X2_F id = id_matrix(); Mat m = mat_id(); Visual *root = t->root;
     ID2D1DeviceContext *save = t->rt; t->rt = dc;                                         /* the draw helpers use t->rt */
     t->cull.left = 0; t->cull.top = 0; t->cull.right = (float)w; t->cull.bottom = (float)h;
+    if (!root && !t->root_explicit) root = pick_root(t);
+    if (t->hwnd && (GetAncestor(t->hwnd, GA_ROOT) == t->hwnd || GetPropW(t->hwnd,L"WXR.CaptionHost"))) {
+        /* An unsupported system backdrop leaves the XAML root transparent. Its Win7
+           replacement is the last opaque theme background, not an opaque black clear. */
+        DWORD rgb = mica_rgb(t);
+        clear.r = ((rgb >> 16) & 255) / 255.0f; clear.g = ((rgb >> 8) & 255) / 255.0f; clear.b = (rgb & 255) / 255.0f;
+    }
     DCB_SetTransform(dc, &id); DCB_Clear(dc, &clear);
     draw_scene_under(t, dc); DCB_SetTransform(dc, &id);
-    if (!root && !t->root_explicit) root = pick_root(t);
     if (root) draw_visual(t, root, (float)w, (float)h, m, 1.0f);
     t->rt = save;
 }
@@ -592,15 +694,33 @@ static void target_render(DTarget *t)
 {
     Compositor *c = (Compositor *)t->o.comp; HRESULT hr; static LONG nrender;
     LONG k = InterlockedIncrement(&nrender);
+#ifndef WXR_RETAIL
+    if (t->root && t->w >= 400) {
+        static UINT previous_width, previous_height;
+        static unsigned frames_after_resize;
+        if (previous_width != t->w || previous_height != t->h) {
+            previous_width = t->w; previous_height = t->h; frames_after_resize = 0;
+        }
+        if (frames_after_resize < 12 && ++frames_after_resize == 12) {
+            WCHAR path[MAX_PATH];
+            if (GetEnvironmentVariableW(L"WXR_DCOMP_TREE", path, MAX_PATH - 8)) {
+                FILE *output;
+                lstrcatW(path, L".resize");
+                output = _wfopen(path, L"w");
+                if (output) { fprintf(output, "target %ux%u\n", t->w, t->h); tree_dump(output, t->root, 0); fclose(output); }
+            }
+        }
+    }
+#endif
     if (k <= 3 || k % 200 == 0) {
         int nv = 0, nspr = 0, nb = 0, ns = 0, nh = 0; if (t->root) tree_stats(t->root, &nv, &nspr, &nb, &ns, &nh);
-        comp_log("render #%ld: %ux%u sc=%p root=%p (%.0fx%.0f) visuals=%d hidden=%d sprites=%d brushed=%d surface-brushed=%d\n", k, t->w, t->h, (void *)t->sc, (void *)t->root,
+        comp_log("render #%ld: %ux%u target=%p root=%p (%.0fx%.0f) visuals=%d hidden=%d sprites=%d brushed=%d surface-brushed=%d\n", k, t->w, t->h, (void *)t->target, (void *)t->root,
                  t->root ? t->root->size.X : 0.0f, t->root ? t->root->size.Y : 0.0f, nv, nh, nspr, nb, ns);
     }
     { static DWORD first, at; static LONG snapped; char b[16];
       if (k == 1) { first = GetTickCount(); at = GetEnvironmentVariableA("WXR_DCOMP_SNAP_AT", b, sizeof b) ? (DWORD)atoi(b) : 8000; }   /* ms after the first frame */
       { extern volatile LONG g_dc_lifted_drawn;   /* WinUI 3: dump once the lifted compositor's surface has been drawn (dcomp_surface.c) */
-        if (k >= 3 && (GetTickCount() - first >= at || g_dc_lifted_drawn) && t->w >= 400 && !InterlockedExchange(&snapped, 1)) k = 60; else if (k == 60) k = 61; } }   /* not the small caption targets */
+        if (k >= 3 && ((at && GetTickCount() - first >= at) || (!at && g_dc_lifted_drawn)) && t->w >= 400 && !InterlockedExchange(&snapped, 1)) k = 60; else if (k == 60) k = 61; } }   /* not the small caption targets */
     if (k == 60) { WCHAR p[MAX_PATH]; if (GetEnvironmentVariableW(L"WXR_DCOMP_SNAP", p, MAX_PATH)) comp_log("snapshot -> 0x%08lX\n", (unsigned long)dc_snapshot_png(t->hwnd, p));
         if (t->root && GetEnvironmentVariableW(L"WXR_DCOMP_TREE", p, MAX_PATH)) { FILE *f = _wfopen(p, L"w"); if (f) { int i, n = 0; tree_dump(f, t->root, 0);
             /* orphans: visuals with children but no parent, other than the root (a subtree built but never attached, or attached through
@@ -636,7 +756,10 @@ static void target_render(DTarget *t)
     if (hr == (HRESULT)0x8899000C) release_rt(t); else if (FAILED(hr)) comp_log("EndDraw failed 0x%08lX\n", (unsigned long)hr);
     c->rendering--;
     LeaveCriticalSection(&g_dc_lock);
-    if (t->sc) { LARGE_INTEGER p0, p1; QueryPerformanceCounter(&p0); hr = IDXGISwapChain1_Present(t->sc, 1, 0); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1); if (FAILED(hr) && k <= 200) comp_log("Present failed 0x%08lX\n", (unsigned long)hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { comp_log("device removed/reset (0x%08lX)\n", (unsigned long)hr); release_rt(t); }
+    if (SUCCEEDED(hr)) {
+      LARGE_INTEGER p0, p1;
+      QueryPerformanceCounter(&p0); hr = present_gdi(t); QueryPerformanceCounter(&p1); t->last_present_ms = pf_ms(p0, p1);
+      if (FAILED(hr) && k <= 200) comp_log("GDI present failed 0x%08lX\n", (unsigned long)hr);
       else if (SUCCEEDED(hr)) {   /* the WXR shell's splash screen leaves once the app's frames arrive (wxrsys WxrFramePresented) */
         static void (WINAPI *fp)(HWND); static LONG looked;
         if (!InterlockedExchange(&looked, 1)) { HMODULE u = GetModuleHandleA("wxrsys.dll"); fp = u ? (void (WINAPI *)(HWND))GetProcAddress(u, "WxrFramePresented") : NULL; }
@@ -652,6 +775,11 @@ static LRESULT CALLBACK target_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     if (!t) return DefWindowProcW(hwnd, msg, wp, lp);
     old = t->oldproc;
     switch (msg) {
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        InterlockedIncrement(&wallpaper_generation);
+        dc_request_paint(hwnd);
+        break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); if (!t->in_paint) { t->in_paint = TRUE; target_render(t); t->in_paint = FALSE; } EndPaint(hwnd, &ps); return 0; }
     case WM_TIMER: if (wp == TIMER_ID) { if (!t->in_paint) { t->in_paint = TRUE; target_render(t); t->in_paint = FALSE; } return 0; } break;
@@ -790,7 +918,6 @@ HRESULT dc_desktop_interop_qi(CObj *o, REFIID r, void **p)
 }
 
 /* ---- snapshot: render the tree of the bound window into an offscreen bitmap and save a PNG (WIC) ---- */
-#include <wincodec.h>
 HRESULT dc_snapshot_png(HWND hwnd, const WCHAR *path)
 {
     DTarget *t = IsWindow(hwnd) ? (DTarget *)GetPropW(hwnd, PROP_TARGET) : NULL; DcDev *d = dc_dev(); ID2D1DeviceContext *dc = NULL; ID2D1Bitmap1 *bmp = NULL, *stage = NULL; D2D1_BITMAP_PROPERTIES1 bp;
