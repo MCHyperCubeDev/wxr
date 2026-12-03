@@ -680,6 +680,7 @@ static int sh_place_file(WCHAR *ini) { WCHAR user[128]; DWORD un = 128; pkg_load
   _snwprintf(ini, MAX_PATH, L"%ls\\Users\\%ls\\window.ini", g_wxr_root, user); return 1; }
 static void sh_place_save(HWND h) {
   WINDOWPLACEMENT wp; WCHAR ini[MAX_PATH], v[96]; wp.length = sizeof wp;
+  if (GetPropW(h, L"WXR.CaptionHost")) return;   /* a CoreWindow inside the title-bar frame: the frame keeps the placement */
   if (!sh_place_file(ini) || !GetWindowPlacement(h, &wp) || wp.showCmd == SW_SHOWMINIMIZED && wp.rcNormalPosition.right <= wp.rcNormalPosition.left) return;
   _snwprintf(v, 96, L"%ld,%ld,%ld,%ld", wp.rcNormalPosition.left, wp.rcNormalPosition.top, wp.rcNormalPosition.right, wp.rcNormalPosition.bottom);
   WritePrivateProfileStringW(g_aumid, L"Rect", v, ini); WritePrivateProfileStringW(g_aumid, L"Max", IsZoomed(h) ? L"1" : L"0", ini); }
@@ -765,12 +766,10 @@ static LRESULT CALLBACK sh_caption_host_proc(HWND window, UINT message, WPARAM p
   if (content && (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED || message == WM_DWMCOMPOSITIONCHANGED))
     SendMessageW(content,message,parameter,data);
   if (message == WM_SETFOCUS && content) SetFocus(content);
-  if (message == WM_CLOSE && content) {
-    SendMessageW(content,WM_CLOSE,0,0);
-    if (IsWindow(window)) DestroyWindow(window);
-    return 0;
-  }
-  if (message == WM_DESTROY) PostQuitMessage(0);
+  /* closing goes to the CoreWindow, which ends the app its own way; the frame follows the CoreWindow (WM_APP + 0x276 from
+     sh_frame_subclass when it is destroyed). The frame does not end the thread's message loop itself. */
+  if (message == WM_CLOSE && content && IsWindow(content)) { SendMessageW(content,WM_CLOSE,0,0); return 0; }
+  if (message == WM_APP + 0x276 || (message == WM_CLOSE && !(content && IsWindow(content)))) { DestroyWindow(window); return 0; }
   return DefWindowProcW(window,message,parameter,data);
 }
 static HWND sh_caption_host(HWND content) {
@@ -845,6 +844,7 @@ static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
 {
   (void)id; (void)ref;
   { HWND host = (HWND)GetPropW(h,L"WXR.CaptionHost");
+    if (host && msg == WM_DESTROY) { RemovePropW(h,L"WXR.CaptionHost"); RemovePropW(host,L"WXR.CoreWindow"); PostMessageW(host,WM_APP + 0x276,0,0); host = NULL; }
     if (host && msg == WM_SETTEXT) SetWindowTextW(host,(LPCWSTR)lp);
     if (host && msg == WM_NCHITTEST) {
       LRESULT hit = SendMessageW(host,msg,wp,lp);

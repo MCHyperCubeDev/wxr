@@ -89,6 +89,7 @@ static int in_is_client_mouse(const MSG *m)
   if (m->message != WM_MOUSEWHEEL && !ClientToScreen(m->hwnd, &pt)) return 0;
   root = GetAncestor(m->hwnd, GA_ROOT);
   if (!root) root = m->hwnd;
+  if (!GetPropW(root, L"WXR.CoreWindow")) return 1;   /* only a CoreWindow inside the title-bar frame (wxrshell sh_caption_host) */
   if (!SendMessageTimeoutW(root, WM_NCHITTEST, 0,
       MAKELPARAM((short)pt.x, (short)pt.y), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &hit)) return 1;
   return (LRESULT)hit == HTCLIENT;
