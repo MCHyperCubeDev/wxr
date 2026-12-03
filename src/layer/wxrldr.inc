@@ -427,12 +427,13 @@ static void wxr_window_decorate(HWND h) {
 
 #include "../common/wxr_mica.h"
 /* ---- splash screen: what Win10's shell shows from the manifest until the app's first frame ----
-   An owned popup exactly over the CoreWindow's client area (a child window would clip the app's first frames away) paints the Mica colour and the SplashImage (centred, at its logical size: the image's
+   An owned popup exactly over the CoreWindow's client area (a child window would clip the app's first frames away) paints SplashColor and the SplashImage (centred, at its logical size: the image's
    pixels / SplashScale%, times the screen scale). It goes away at the second frame dcomp presents after the app's activation returned
-   (WxrFramePresented, called by dcomp after each Present), or after 20 s. */
+   (WxrFramePresented, called by dcomp after each Present), or after 20 s. SplashColor "transparent" is the accent colour, as on Win10 (here
+   Win7's glass colour, GetUserColorPreference); a manifest with no colour gets a light tint of the wallpaper (wxr_mica.h). */
 static HWND g_splash, g_splash_parent; static volatile LONG g_splash_ready, g_splash_frames;
 static void *g_splash_img; static UINT g_splash_iw, g_splash_ih; static int g_splash_scale = 100;
-static LONG g_splash_wallpaper_generation;
+static LONG g_splash_wallpaper_generation; static COLORREF g_splash_bg; static int g_splash_tint;
 typedef struct { UINT32 ver; void *cb; BOOL nobg, nocodecs; } WxrGdipIn_;
 static int (WINAPI *p_GdipCreateFromHDC)(HDC, void **); static int (WINAPI *p_GdipDrawImageRectI)(void *, void *, int, int, int, int);
 static int (WINAPI *p_GdipDeleteGraphics)(void *); static int (WINAPI *p_GdipSetInterpolationMode)(void *, int);
@@ -442,8 +443,9 @@ static LRESULT CALLBACK wxr_splash_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     g_splash_wallpaper_generation++; InvalidateRect(h, NULL, FALSE); return 0;
   case WM_ERASEBKGND: return 1;
   case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT rc; void *g = NULL;
-      DWORD rgb = wxr_mica_rgb(0xF9F9F9,g_splash_wallpaper_generation);
-      HBRUSH background = CreateSolidBrush(RGB((rgb >> 16) & 255,(rgb >> 8) & 255,rgb & 255));
+      COLORREF bg = g_splash_bg; HBRUSH background;
+      if (g_splash_tint) { DWORD rgb = wxr_mica_rgb(0xF9F9F9, g_splash_wallpaper_generation); bg = RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
+      background = CreateSolidBrush(bg);
       GetClientRect(h, &rc); FillRect(dc, &rc, background ? background : GetSysColorBrush(COLOR_WINDOW));
       if (background) DeleteObject(background);
       if (g_splash_img && p_GdipCreateFromHDC && !p_GdipCreateFromHDC(dc, &g) && g) {
@@ -468,6 +470,10 @@ static void wxr_splash_create(HWND parent) {
   GetPrivateProfileStringW(L"app", L"SplashImage", L"", img, MAX_PATH, ini); GetPrivateProfileStringW(L"app", L"SplashColor", L"", col, 40, ini);
   g_splash_scale = GetPrivateProfileIntW(L"app", L"SplashScale", 100, ini); if (g_splash_scale < 25) g_splash_scale = 100;
   if (!img[0] && !col[0]) return;
+  g_splash_tint = 0;
+  if (col[0] == L'#' && lstrlenW(col) >= 7) { unsigned v = (unsigned)wcstoul(col + 1, NULL, 16); if (lstrlenW(col) >= 9) v &= 0xFFFFFF; g_splash_bg = RGB((v >> 16) & 255, (v >> 8) & 255, v & 255); }
+  else if (!_wcsicmp(col, L"transparent")) { DWORD pref[2]; g_splash_bg = SUCCEEDED(GetUserColorPreference(pref, FALSE)) ? (COLORREF)pref[1] : RGB(0, 0x78, 0xD4); }
+  else g_splash_tint = 1;
   if (img[0]) {   /* GDI+ (Win7's) decodes the PNG */
     HMODULE gp = LoadLibraryA("gdiplus.dll"); int (WINAPI *start)(ULONG_PTR *, const WxrGdipIn_ *, void *); int (WINAPI *load)(const WCHAR *, void **);
     int (WINAPI *gw)(void *, UINT *); int (WINAPI *gh)(void *, UINT *); ULONG_PTR tok; WxrGdipIn_ in = { 1, NULL, FALSE, FALSE };
