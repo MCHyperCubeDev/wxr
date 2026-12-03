@@ -1,13 +1,26 @@
 /* rt_appdatapaths.c - Windows.Storage.AppDataPaths getters (IAppDataPaths). Win10's implementation derives the paths from package
- * infrastructure this system does not have (0x80073D54, Media Player's startup threw); here they are the user's ordinary shell folders. */
+ * infrastructure this system does not have (0x80073D54, Media Player's startup threw); here they are the user's ordinary shell folders,
+ * except LocalAppData / RoamingAppData in a packaged process (below). */
 #include "rt_core.h"
 #include <shlobj.h>
 
+/* Win10 reads LocalAppData / RoamingAppData as known folders with KF_FLAG_FORCE_APP_DATA_REDIRECTION: in a packaged process they are the
+   package's own state folders. Notepad 11 keeps its tabs and windows in <LocalAppData>\TabState and \WindowState - on Win11
+   ...\Packages\<family>\LocalState\TabState; with the plain shell folder it wrote them into the user's own AppData\Local. The package
+   folders come from wxrsys's appmodel-state GetStateFolder (kind 1 LocalState, 2 RoamingState), as ApplicationData's do. */
+static int state_folder(int kind, WCHAR *p, DWORD cap)
+{
+    typedef HANDLE (WINAPI *O)(void); typedef BOOL (WINAPI *G)(HANDLE, int, WCHAR *, DWORD *);
+    HMODULE m = GetModuleHandleW(L"wxrsys.dll"); O o = m ? (O)GetProcAddress(m, "OpenState") : NULL; G g = m ? (G)GetProcAddress(m, "GetStateFolder") : NULL; HANDLE h;
+    if (!o || !g || !(h = o())) return 0;   /* not a packaged process: the shell folder */
+    return g(h, kind, p, &cap) ? 1 : 0;
+}
 static HRESULT path_of(int csidl, const WCHAR *sub, void **out)
 {
     WCHAR p[MAX_PATH + 32];
     if (!out) return E_POINTER; *out = NULL;
-    if (FAILED(SHGetFolderPathW(NULL, csidl, NULL, 0, p))) return E_FAIL;
+    if (!((csidl == CSIDL_LOCAL_APPDATA && state_folder(1, p, MAX_PATH)) || (csidl == CSIDL_APPDATA && state_folder(2, p, MAX_PATH))))
+        if (FAILED(SHGetFolderPathW(NULL, csidl, NULL, 0, p))) return E_FAIL;
     if (sub) lstrcatW(p, sub);
     *out = rt_hstring(p); return *out ? S_OK : E_OUTOFMEMORY;
 }

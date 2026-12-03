@@ -56,7 +56,14 @@ __declspec(dllexport) BOOL WINAPI CreateProcessAsUserW(HANDLE tok, LPCWSTR app, 
   else slog("[child] %ls (pid %lu): started with the layer%ls", exe, pi->dwProcessId, env ? L" (caller's environment + WXR variables)" : L"");
   { BYTE il[64]; DWORD n = 0; DWORD rid = 0;
     if (tok && GetTokenInformation(tok, TokenIntegrityLevel, il, sizeof il, &n)) { PSID s = ((TOKEN_MANDATORY_LABEL *)il)->Label.Sid; rid = *GetSidSubAuthority(s, *GetSidSubAuthorityCount(s) - 1); }
-    slog("[child]   token %p integrity 0x%lx | flags 0x%lx | command line (%d chars) follows", (void *)tok, rid, fl, cmd ? lstrlenW(cmd) : 0);
+    slog("[child]   token %p integrity 0x%lx | flags 0x%lx | inherit %d | startup cb %lu flags 0x%lx | command line (%d chars) follows", (void *)tok, rid, fl, inh, si ? si->cb : 0, si ? si->dwFlags : 0, cmd ? lstrlenW(cmd) : 0);
     if (cmd) { int i, n = lstrlenW(cmd); for (i = 0; i < n; i += 200) slog("[child]   cmd> %.200ls", cmd + i); } }
   if (!(fl & CREATE_SUSPENDED)) ResumeThread(pi->hThread);
+  /* A packaged app that relaunches itself (CreateProcessAsUserW with its own token) hands its work to the child and quits, and the child
+     confirms the hand-off through a named event the parent created, which dies with the parent (Notepad 11: /SESSION:<blob>, event
+     97d2261a-...). On Win10/11 the child gets there in milliseconds; here it starts suspended and the layer binds its imports first, so it
+     arrived after the parent had gone, rejected the session and opened "/SESSION:..." as a file. The parent stays here until the child is
+     ready for input (at most 5 s); it has no window of its own yet at this point. */
+  { DWORD t0 = GetTickCount(), w = WaitForInputIdle(pi->hProcess, 5000);
+    slog("[child]   waited for the child: %s after %lu ms", w == 0 ? "ready" : w == WAIT_TIMEOUT ? "timed out" : "not a GUI process / gone", GetTickCount() - t0); }
   SetLastError(0); return TRUE; }

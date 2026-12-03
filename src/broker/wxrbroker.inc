@@ -22,7 +22,7 @@ static void broker_request(const char *req, char *reply, int cap)
     if (t2) { int n = (int)(t2 - t1); if (n >= (int)sizeof aumid) n = sizeof aumid - 1; memcpy(aumid, t1, n); aumid[n] = 0; lstrcpynA(args, t2 + 1, sizeof args); }
     else lstrcpynA(aumid, t1, sizeof aumid);
     if (!wxr_resolve_aumid(g_broker_root, aumid, exe, server, err, sizeof err)) { L("activate %s: %s", aumid, err); _snprintf(reply, cap, "error %s", err); return; }
-    _snprintf(full, sizeof full, "%s%s%s", server, args[0] ? " " : "", args);
+    _snprintf(full, sizeof full, "%s%s%s", server, server[0] && args[0] ? " " : "", args);
     pid = wxr_start_exe(g_broker_root, exe, full, 0, NULL, err, sizeof err);
     if (!pid) { L("activate %s: %s", aumid, err); _snprintf(reply, cap, "error %s", err); return; }
     L("activate %s -> %s (pid %lu)", aumid, exe, (unsigned long)pid);

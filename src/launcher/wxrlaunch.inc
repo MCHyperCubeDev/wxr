@@ -128,11 +128,11 @@ static int wxr_resolve_aumid(const char *root, const char *aumid, char *exe, cha
           if (newer) { lstrcpynA(best, k, sizeof best); lstrcpynA(bestv, ver, sizeof bestv); } }
     }
     if (!best[0]) { _snprintf(err, ecap, "package family %s is not registered for %s", fam, user); return 0; }
-    { char rec[MAX_PATH], loc[MAX_PATH], ent[400], *bar;
+    { char rec[MAX_PATH], loc[MAX_PATH], ent[400], *bar; int fulltrust = 0;
       _snprintf(rec, MAX_PATH, "%s\\ProgramData\\Packages\\%s.ini", root, best);
       GetPrivateProfileStringA("package", "InstallLocation", "", loc, sizeof loc, rec);
       if (!GetPrivateProfileStringA("applications", app, "", ent, sizeof ent, rec)) { _snprintf(err, ecap, "%s has no application '%s'", best, app); return 0; }
-      if ((bar = strchr(ent, '|'))) *bar = 0;
+      if ((bar = strchr(ent, '|'))) { fulltrust = !_stricmp(bar + 1, "Windows.FullTrustApplication"); *bar = 0; }
       if (!ent[0]) { _snprintf(err, ecap, "%s!%s has no executable (not supported yet)", best, app); return 0; }
       _snprintf(exe, MAX_PATH, "%s\\%s", loc, ent);
       /* GDK titles: the Application is GameLaunchHelper.exe, which needs the Win10 game-filter driver (gameflt) and exits with
@@ -144,7 +144,9 @@ static int wxr_resolve_aumid(const char *root, const char *aumid, char *exe, cha
         if (f != INVALID_HANDLE_VALUE) { ReadFile(f, buf, sizeof buf - 1, &got, NULL); CloseHandle(f); buf[got] = 0;
           if ((p = strstr(buf, "<Executable ")) && (p = strstr(p, "Name=\"")) && (q = strchr(p += 6, '"')) && q - p > 0 && q - p < 200) {
             *q = 0; _snprintf(exe, MAX_PATH, "%s\\%s", loc, p); } } }
-      /* Win10 passes the app's registered WinRT server name; ours is made up the same shape (wxrshell accepts any) */
-      _snprintf(server, 200, "-ServerName:%s.AppXwxr%.24s.mca", app, fam); }
+      /* Win10 passes the app's registered WinRT server name; ours is made up the same shape (wxrshell accepts any). Only to UWP
+         (CoreApplication) entry points: a full-trust desktop app gets its plain command line - Notepad 11 took the switch for a file
+         to open ("The system cannot find the path specified" on every start). */
+      if (fulltrust) server[0] = 0; else _snprintf(server, 200, "-ServerName:%s.AppXwxr%.24s.mca", app, fam); }
     return 1;
 }
