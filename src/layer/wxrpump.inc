@@ -82,17 +82,19 @@ __declspec(dllexport) DWORD WINAPI DrainThreadCoreMessagingCompletions(void) {
   while ((r = t_cmpend)) { t_cmpend = *(void **)r; *(void **)r = shared[1]; shared[1] = r; }
   return 1;   /* 0 is CoreMessaging's E_FAIL fail-fast (DrainIoCompletionPort) */
 }
-/* NtUserScheduleDispatchNotification answers 2 = "arm the dispatch timer" */
-/* An input-priority dispatch request. "2" alone makes CoreMessaging SetTimer(hwnd, 1, 0): the WM_TIMER runs DoWork at timer
-   priority, BELOW the input-priority item, which stays pending until some other DoWork happens to take it (and SetTimer from a
-   thread that does not own the window fails outright). That was the Store's skeleton front page: "data ready" work items queued
-   to the UI thread sat there. The message that runs DoWork at input priority is 0x60 with wParam 0: post it,
-   still answer 2. */
+/* NtUserScheduleDispatchNotification (user32 #2582): CoreMessaging (Win10 coremessaging.dll and WinAppSDK CoreMessagingXP alike,
+   UserAdapter::ScheduleInputPriorityUserDispatch) acts on the answer itself - 1: SendMessageCallbackW(hwnd, 0x60, 7) (a sent message:
+   input priority, async across threads), 2: SetTimer(hwnd, 1, 0) (DoWork once pending input has gone first), 0: failure. win32k
+   posts nothing. Same thread -> 2 (the request comes from YieldToUser: input first, then go on); another thread -> 1 (SetTimer on a
+   window of another thread fails - that left the Store's "data ready" items queued on its UI thread).
+   This used to answer 2 and also POST 0x60/0: CoreMessaging's yield check (Win32EventLoopBridge::QueryDeferYieldCheck) reads the
+   thread's queue bits before each work item and yields while a message is posted, so every DoWork yielded on our own post and asked
+   again - about 80 requests a second while idle, and work queued to the UI thread (WinUI 3 island content: Notepad 11's tab title,
+   "+", status bar) waited for some input. */
 __declspec(dllexport) DWORD WINAPI ScheduleDispatchNotification(void *a, DWORD b) {
-  static volatile LONG nl; LONG c = InterlockedIncrement(&nl);
-  if (c <= 5 || !(c % 1000)) slog("[pump] ScheduleDispatchNotification(%p, %lu) #%ld from tid %lu (view %lu) -> 2 + 0x60/0", a, b, c, GetCurrentThreadId(), g_view_tid);
-  if (a) PostMessageW((HWND)a, 0x60, 0, 0);
-  return 2; }
+  static volatile LONG nl; LONG c = InterlockedIncrement(&nl); DWORD r = a && GetWindowThreadProcessId((HWND)a, NULL) != GetCurrentThreadId() ? 1 : 2;
+  if (c <= 5 || !(c % 1000)) slog("[pump] ScheduleDispatchNotification(%p, %lu) #%ld from tid %lu (view %lu) -> %lu", a, b, c, GetCurrentThreadId(), g_view_tid, r);
+  return r; }
 __declspec(dllexport) DWORD WINAPI HasDeferredInputForCoreDispatcher(void) { return 0; }
 __declspec(dllexport) HRESULT WINAPI RoCreateNonAgilePropertySet(void **out) {
   void *hs = NULL; WCHAR *name = L"Windows.Foundation.Collections.PropertySet"; typedef HRESULT (WINAPI *PCr)(const WCHAR *, UINT32, void **); PCr cr;
