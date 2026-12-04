@@ -119,6 +119,7 @@ static HRESULT make_factory(W(ICompositor) *This, void *graph, W(ICompositionEff
         hr = comp_return_default(o, (void **)result); comp_release(o); return hr; }
     eff_walk((IUnknown *)graph, acc, &found, 0);
     if (found && acc[3] > 0) {    /* un-premultiply against the accumulated coverage, then opaque */
+        eff_layers((IUnknown *)graph, f, 1.0f, L"", 0, 0);
         f->color.R = (BYTE)(acc[0] * 255.0f + 0.5f); f->color.G = (BYTE)(acc[1] * 255.0f + 0.5f); f->color.B = (BYTE)(acc[2] * 255.0f + 0.5f); f->color.A = 255; f->has = 1;
         comp_log("effect factory: %d colour layer(s) -> solid #%02X%02X%02X (effects drawn as their colour, no blur)\n", found, f->color.R, f->color.G, f->color.B);
     } else { static LONG nl; int log = InterlockedIncrement(&nl) <= 6;
@@ -149,6 +150,18 @@ HRESULT STDMETHODCALLTYPE CI_(ICompositionEffectBrush, SetSourceParameter)(W(ICo
     if (i < 0) { static LONG n; if (InterlockedIncrement(&n) <= 5) comp_log("EffectBrush.SetSourceParameter('%ls'): not a parameter of a drawn graph (ignored)\n", name ? WindowsGetStringRawBuffer(name, NULL) : L""); return S_OK; }
     comp_assign(&b->srcs[i], source ? comp_obj_of_any(source, "EffectBrush.SetSourceParameter") : NULL); INVALIDATE(OBJ_OF(This)); return S_OK;
 }
+int comp_brush_uses_wallpaper(CObj *o, unsigned depth)
+{
+    int i; EffBrush *b;
+    if (!o || !depth) return 0;
+    if (o->cls == CLS_CompositionBackdropBrush) return (o->flags & OBJ_MICA_WALLPAPER) != 0;
+    if (o->cls != CLS_CompositionEffectBrush) return 0;
+    b = (EffBrush *)o;
+    for (i = 0; i < b->nsrc; i++)
+        if (comp_brush_uses_wallpaper(b->srcs[i], depth - 1)) return 1;
+    return 0;
+}
+
 static void eb_destroy(CObj *o) { EffBrush *b = (EffBrush *)o; int i; for (i = 0; i < EFF_MAXSRC; i++) if (b->srcs[i]) comp_release(b->srcs[i]); }
 int comp_effect_composite(CObj *o, UINT32 *mode, CObj **srcs, int max)
 {
