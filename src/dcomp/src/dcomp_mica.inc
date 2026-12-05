@@ -144,10 +144,14 @@ static DWORD WINAPI mica_worker(void *unused)
         MicaMonitor *m=&next->mon[i];
         wxr_mica_bgr desktop={GetBValue(k.desktop),GetGValue(k.desktop),GetRValue(k.desktop)};
         m->cache=wxr_mica_create();
-        if (!m->cache || wxr_mica_update(m->cache,&src,1,k.rect[i],k.layout,desktop,16)<0) continue;
+        if (!m->cache) continue;
         for (style=0;style<2;style++) {
             wxr_mica_image out={0};
-            if (wxr_mica_texture(m->cache,wxr_mica_style_default(style,1),&out)<0) continue;
+            /* The backdrop cache is repainted only after a wallpaper or
+               display change. Keep geometry identical for the two textures. */
+            unsigned radius=style ? 28 : 16;
+            if (wxr_mica_update(m->cache,&src,1,k.rect[i],k.layout,desktop,radius)<0 ||
+                wxr_mica_texture(m->cache,wxr_mica_style_default(style,1),&out)<0) continue;
             m->pixels[style]=malloc(out.size);
             if (!m->pixels[style]) continue;
             memcpy(m->pixels[style],out.bgra,out.size);

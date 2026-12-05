@@ -25,6 +25,9 @@ loading a replacement. If there is no cached texture yet, it uses native
 Aero glass on DXGI targets rather than painting a solid placeholder.
 An inactive Mica window deliberately uses a solid theme color and resumes wallpaper rendering when activated. High-contrast windows continue to use the application fallback.
 
-The cached wallpaper is downsampled, blurred with three separable box
-passes, then desaturated and theme-tinted. This is not a pixel-exact
-reimplementation of the Windows 11 compositor.
+The wallpaper cache uses a neutral theme luminance, gamut-limited wallpaper
+chroma and a separate tint. Three box passes serve as an efficient approximate
+Gaussian. The wallpaper worker prepares light and dark textures at 16 and 28
+texture-pixel box radii respectively; this preserves the broad wallpaper
+colors while reducing smaller details in dark mode. These are preview values,
+not a pixel-exact reimplementation of the Windows 11 compositor.
