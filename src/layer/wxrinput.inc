@@ -85,6 +85,8 @@ static int in_is_client_mouse(const MSG *m)
 {
   HWND root; POINT pt; DWORD_PTR hit = HTCLIENT;
   if (!m || !m->hwnd || !IsWindow(m->hwnd)) return 0;
+  /* These owned Win32 buttons need WM_MOUSE* for hover and clicks, not XAML pointer events. */
+  if (GetPropW(m->hwnd,L"WXR.NativeCaptionButton")) return 0;
   pt.x = (short)LOWORD(m->lParam); pt.y = (short)HIWORD(m->lParam);
   if (m->message != WM_MOUSEWHEEL && !ClientToScreen(m->hwnd, &pt)) return 0;
   root = GetAncestor(m->hwnd, GA_ROOT);

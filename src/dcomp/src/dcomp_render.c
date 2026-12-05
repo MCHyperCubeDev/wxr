@@ -7,11 +7,15 @@
 #define TIMER_ID 0x7C01
 #define FRAME_MS 16
 #define MICA_TIMER_ID 0x7C03
+#define EDGE_TIMER_ID 0x7C04
 
 struct DTarget {
     CObj o; MicaTarget mica; BOOL mica_timer, mica_glass, mica_inactive; COLORREF mica_inactive_rgb; HWND hwnd; BOOL topmost; Visual *root; WNDPROC oldproc; BOOL subclassed; BOOL root_explicit;
     IDXGISwapChain1 *sc; ID2D1DeviceContext *rt; ID2D1Bitmap1 *back; ID2D1SolidColorBrush *solid; UINT w, h; BOOL timer; BOOL in_paint; CView dct; double last_present_ms;
     ID2D1DeviceContext *mica_overlay_dc; int mica_overlay_dark;
+    ID3D11Texture2D *edge_stage;
+    BOOL edge_pending;
+    DWORD edge_tick;
     BOOL popup; RECT blur; float blurrad;   /* popups: per-pixel alpha; the Aero blur region now set */
     ID3D11Texture2D *gtex, *gstage; HDC gdc; HBITMAP gdib; HGDIOBJ gold; void *gbits;   /* GDI fallback (no swap chain): see gdi_create */
     int bd; D2D1_RECT_F bdbox, clipbox; float bdrad, cliprad;   /* while drawing: inside the system backdrop; its device box this frame; the clips' box/radius */
@@ -41,6 +45,9 @@ HRESULT dc_snapshot_png(HWND hwnd, const WCHAR *path);
 static void release_rt(DTarget *t)
 {
     mica_reset(&t->mica);
+    if(t->hwnd) KillTimer(t->hwnd,EDGE_TIMER_ID);
+    if(t->edge_stage){UREL(t->edge_stage);t->edge_stage=NULL;}
+    t->edge_pending=FALSE;t->edge_tick=0;
     if (t->solid) { ID2D1SolidColorBrush_Release(t->solid); t->solid = NULL; }
     if (t->rt) { ID2D1DeviceContext_SetTarget(t->rt, NULL); UREL(t->rt); t->rt = NULL; }
     if (t->back) { UREL(t->back); t->back = NULL; }
@@ -912,6 +919,63 @@ static void tree_dump(FILE *f, Visual *v, int depth)
     if (comp_is_a(v->o.cls, CLS_ContainerVisual)) { Container *c = (Container *)v; for (i = 0; i < c->nkids && depth < 60; i++) tree_dump(f, c->kids[i], depth + 1); }
 }
 /* a render request (renders are driven by WM_PAINT) */
+/* Four pixels, read asynchronously from the app's own BGRA surface.
+   Never map the full frame or include potentially overlapping windows. */
+static void edge_sample(DTarget *t)
+{
+    typedef void (WINAPI *Publish)(HWND,const DWORD *);
+    static Publish publish;
+    HWND host=(HWND)GetPropW(t->hwnd,L"WXR.CaptionHost");
+    UINT radius=(UINT)(ULONG_PTR)GetPropW(host,L"WXR.RoundEdgeSample");
+    ID3D11Texture2D *src=NULL;
+    ID3D11DeviceContext *ctx=NULL;
+    D3D11_TEXTURE2D_DESC desc;
+    D3D11_MAPPED_SUBRESOURCE map;
+    DcDev *d;
+    DWORD now=GetTickCount();
+    BOOL drained=FALSE;
+    if(!radius || !t->sc || t->w<radius*4+4 || t->h<radius*4+4) return;
+    if(!publish) publish=(Publish)GetProcAddress(GetModuleHandleW(L"wxrsys.dll"),"WxrFrameEdgeColors");
+    if(!publish) return;
+    d=dc_dev(); if(!d) return;
+    ID3D11Device_GetImmediateContext(d->d3d,&ctx);
+    if(!ctx) return;
+    if(t->edge_pending){
+        HRESULT hr=ID3D11DeviceContext_Map(ctx,(ID3D11Resource *)t->edge_stage,0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&map);
+        if(hr==DXGI_ERROR_WAS_STILL_DRAWING && now-t->edge_tick<160){
+            SetTimer(t->hwnd,EDGE_TIMER_ID,35,NULL);
+            goto done;
+        }
+        if(SUCCEEDED(hr)){
+            DWORD colors[4];
+            memcpy(colors,map.pData,sizeof colors);
+            ID3D11DeviceContext_Unmap(ctx,(ID3D11Resource *)t->edge_stage,0);
+            publish(host,colors);
+        }
+        t->edge_pending=FALSE;
+        drained=TRUE;
+    }
+    if(drained || (t->edge_tick && now-t->edge_tick<95)) goto done;
+    if(FAILED(IDXGISwapChain1_GetBuffer(t->sc,0,&IID_ID3D11Texture2D,(void **)&src))) goto done;
+    ID3D11Texture2D_GetDesc(src,&desc);
+    if(desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width!=t->w || desc.Height!=t->h) goto done;
+    if(!t->edge_stage){
+        desc.Width=4;desc.Height=1;desc.MipLevels=1;desc.ArraySize=1;
+        desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;
+        if(FAILED(ID3D11Device_CreateTexture2D(d->d3d,&desc,NULL,&t->edge_stage))) goto done;
+    }
+    for(UINT i=0;i<4;i++){
+        UINT x=(i&1)?t->w-radius-1:radius;
+        UINT y=(i&2)?t->h-1:0;
+        D3D11_BOX box={x,y,0,x+1,y+1,1};
+        ID3D11DeviceContext_CopySubresourceRegion(ctx,(ID3D11Resource *)t->edge_stage,0,i,0,0,(ID3D11Resource *)src,0,&box);
+    }
+    t->edge_tick=now|1;t->edge_pending=TRUE;
+    SetTimer(t->hwnd,EDGE_TIMER_ID,35,NULL);
+done:
+    if(src) UREL(src);
+    UREL(ctx);
+}
 static void dc_request_paint(HWND h) { InvalidateRect(h, NULL, FALSE); }
 void dc_dev_lock(int on);   /* dcomp_obj.c: the rendering device's D3D lock, held across a frame */
 static void target_render(DTarget *t)
@@ -960,6 +1024,7 @@ static void target_render(DTarget *t)
     draw_scene(t, t->rt, t->w, t->h);
     QueryPerformanceCounter(&q2);
     hr = DCB_EndDraw(t->rt, NULL, NULL);
+    if(SUCCEEDED(hr)) edge_sample(t);
     QueryPerformanceCounter(&q3);
     if (perflog()) { static double st, sd, se, sp; static LONG nf; static LARGE_INTEGER last, win0; double gap = last.QuadPart ? pf_ms(last, q0) : 0; (void)gap; (void)q4;
         if (!nf) win0 = q0; st += pf_ms(q0, q1); sd += pf_ms(q1, q2); se += pf_ms(q2, q3); sp += t->last_present_ms; last = q0;
@@ -992,6 +1057,7 @@ static void target_render(DTarget *t)
         HWND host=(HWND)GetPropW(t->hwnd,L"WXR.CaptionHost");
         if(host) {
             InvalidateRect(host,NULL,FALSE);
+            PostMessageW(host,WM_APP+0x278,0,0); /* repaint the actual owner-drawn buttons */
             if(!old_mica_rev && t->mica.rev)
                 PostMessageW(host,WM_APP+0x274,0,0); /* repaint native caption after the first wallpaper frame */
         }
@@ -1009,7 +1075,12 @@ static LRESULT CALLBACK target_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); if (!t->in_paint) { t->in_paint = TRUE; target_render(t); t->in_paint = FALSE; } EndPaint(hwnd, &ps); return 0; }
-    case WM_TIMER: if (wp == MICA_TIMER_ID) { mica_poll(hwnd);
+    case WM_TIMER: if(wp==EDGE_TIMER_ID){
+            KillTimer(hwnd,EDGE_TIMER_ID);
+            if(t->edge_pending && !t->in_paint) {dc_dev_lock(1);edge_sample(t);dc_dev_lock(0);}
+            return 0;
+        }
+        if (wp == MICA_TIMER_ID) { mica_poll(hwnd);
             if (t->mica_inactive==mica_window_active(hwnd) ||
                 (!t->mica_inactive && t->mica.rev!=mica_current_rev())) dc_request_paint(hwnd); return 0; } if (wp == TIMER_ID) { if (!t->in_paint) { t->in_paint = TRUE; target_render(t); t->in_paint = FALSE; } return 0; } break;
     case WM_ACTIVATE:

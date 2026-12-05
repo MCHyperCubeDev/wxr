@@ -711,6 +711,8 @@ static BOOL CALLBACK sh_notify_accent_window(HWND window, LPARAM process) {
   if (owner == (DWORD)process) PostMessageW(window, WM_THEMECHANGED, 0, 0);
   return TRUE;
 }
+#include "wxrroundframe.h"
+#include "wxrcaptionbuttons.h"
 static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
 static void sh_fit_caption_content(HWND window, HWND content) {
   typedef HRESULT (WINAPI *QueryFrame)(HWND,DWORD,void *,DWORD);
@@ -727,6 +729,35 @@ static void sh_fit_caption_content(HWND window, HWND content) {
   if (current.right != client.right || current.bottom != client.bottom ||
       origin.x != parent_origin.x || origin.y != parent_origin.y)
     SetWindowPos(content,NULL,0,0,client.right,client.bottom,SWP_NOZORDER|SWP_NOACTIVATE);
+  if (GetPropW(window,L"WXR.CustomCaption")) {
+    HRGN clip, previous;
+    int id;
+    RemovePropW(window,L"WXR.CaptionPaintBottom");
+    sh_cap_layout(window,TRUE);
+    /* CoreWindow can retake sibling z-order when it activates its input
+       surface. Reserve the exact button rectangles in its HWND region,
+       so the desktop's hit-test can reach the real button controls. */
+    clip=CreateRectRgn(0,0,client.right,client.bottom);
+    previous=CreateRectRgn(0,0,0,0);
+    for (id=SH_CAP_MIN; clip && id<=SH_CAP_CLOSE; id++) {
+      HWND button=GetDlgItem(window,id);
+      RECT r;
+      if (button && GetWindowRect(button,&r)) {
+        HRGN hole;
+        MapWindowPoints(NULL,content,(POINT *)&r,2);
+        hole=CreateRectRgn(r.left,r.top,r.right,r.bottom);
+        if (hole) { CombineRgn(clip,clip,hole,RGN_DIFF); DeleteObject(hole); }
+      }
+    }
+    if (clip && !(previous && GetWindowRgn(content,previous)!=ERROR && EqualRgn(previous,clip)) &&
+        SetWindowRgn(content,clip,TRUE)) {
+      SetPropW(content,L"WXR.NativeCaptionClip",(HANDLE)1);
+      clip=NULL;
+    }
+    if (clip) DeleteObject(clip);
+    if (previous) DeleteObject(previous);
+    return;
+  }
   origin.x = origin.y = 0;
   if (query && SUCCEEDED(query(window,5,&buttons,sizeof buttons)) &&
       GetWindowRect(window,&frame) && ClientToScreen(content,&origin)) {
@@ -765,6 +796,7 @@ static void sh_fit_caption_content(HWND window, HWND content) {
       BOOL unchanged = previous && GetWindowRgn(content,previous) != ERROR && EqualRgn(previous,region);
       if (!unchanged && SetWindowRgn(content,region,TRUE)) {
         region = NULL;
+        SetPropW(content,L"WXR.NativeCaptionClip",(HANDLE)1);
         RedrawWindow(window,&buttons,NULL,RDW_INVALIDATE|RDW_FRAME|RDW_NOCHILDREN);
       }
     }
@@ -826,6 +858,19 @@ static LRESULT CALLBACK sh_caption_host_proc(HWND window, UINT message, WPARAM p
   }
   if (message == WM_SIZE && content && GetParent(content) == window && parameter != SIZE_MINIMIZED)
     sh_fit_caption_content(window,content);
+  if (message == SH_CAP_MICA_CHANGED) {
+    if(GetPropW(window,L"WXR.CustomCaption")) sh_cap_invalidate(window);
+    return 0;
+  }
+  if (message == WM_DRAWITEM && sh_cap_draw(window,content,(const DRAWITEMSTRUCT *)data))
+    return TRUE;
+  if (message == WM_COMMAND && HIWORD(parameter)==BN_CLICKED && LOWORD(parameter)>=SH_CAP_MIN &&
+      LOWORD(parameter)<=SH_CAP_CLOSE && (HWND)data==GetDlgItem(window,LOWORD(parameter))) {
+    UINT action=LOWORD(parameter)==SH_CAP_MIN?SC_MINIMIZE:LOWORD(parameter)==SH_CAP_CLOSE?SC_CLOSE:
+                IsZoomed(window)?SC_RESTORE:SC_MAXIMIZE;
+    PostMessageW(window,WM_SYSCOMMAND,action,0);
+    return 0;
+  }
   if (message == WM_PAINT) {
     PAINTSTRUCT paint;
     HDC dc = BeginPaint(window,&paint);
@@ -839,8 +884,12 @@ static LRESULT CALLBACK sh_caption_host_proc(HWND window, UINT message, WPARAM p
   if (message == WM_MOVE && content) {
     InvalidateRect(window,NULL,FALSE);
     InvalidateRect(content,NULL,FALSE);
+    if(GetPropW(window,L"WXR.CustomCaption")) sh_cap_invalidate(window);
   }
   if (message == WM_ACTIVATE && content) SendMessageW(content,message,parameter,data);
+  if (GetPropW(window,L"WXR.CustomCaption") &&
+      (message == WM_ACTIVATE || message == WM_THEMECHANGED || message == WM_SETTINGCHANGE || message == WM_DWMCOMPOSITIONCHANGED))
+    sh_cap_layout(window,TRUE);
   if (content && (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED || message == WM_DWMCOMPOSITIONCHANGED))
     SendMessageW(content,message,parameter,data);
   if (message == WM_SETFOCUS && content) SetFocus(content);
@@ -878,6 +927,7 @@ static HWND sh_caption_host(HWND content) {
   SetWindowLongPtrW(content,GWL_EXSTYLE,GetWindowLongPtrW(content,GWL_EXSTYLE)&~(WS_EX_APPWINDOW|WS_EX_WINDOWEDGE|WS_EX_LAYERED));
   SetParent(content,window);
   wxr_window_decorate(window);
+  if (g_wxr_on) sh_round_frame_attach(window);
   ShowWindow(window,(style & WS_MAXIMIZE) ? SW_MAXIMIZE : SW_SHOW);
   return window;
 }
@@ -888,10 +938,10 @@ static void sh_refresh_caption(HWND window) {
   ExtendFrame extend = dwm ? (ExtendFrame)GetProcAddress(dwm,"DwmExtendFrameIntoClientArea") : NULL;
   SetFrameAttribute attribute = dwm ? (SetFrameAttribute)GetProcAddress(dwm,"DwmSetWindowAttribute") : NULL;
   RECT glass = {0,0,(LONG)(32 * wa_scale(window)),0};
-  int native_rendering = 2;
+  int native_rendering = GetPropW(window,L"WXR.RoundEdgeActive") ? 1 : 2;
   if (attribute) attribute(window,2,&native_rendering,sizeof native_rendering);
   SetWindowPos(window,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
-  if (extend && SUCCEEDED(extend(window,&glass)) && GetPropW(window,L"WXR.CoreWindow"))
+  if (native_rendering == 2 && extend && SUCCEEDED(extend(window,&glass)) && GetPropW(window,L"WXR.CoreWindow"))
     SetPropW(window,L"WXR.CaptionGlassTop",(HANDLE)(ULONG_PTR)glass.top);
   { HWND content = (HWND)GetPropW(window,L"WXR.CoreWindow");
     if (content) sh_fit_caption_content(window,content);
@@ -913,6 +963,17 @@ static void sh_apply_titlebar(HWND window, BOOL extended) {
     window = (HWND)GetPropW(content,L"WXR.CaptionHost");
     RemovePropW(content,L"WXR.NativeCaptionOverlay");
   }
+  if (extended && sh_cap_create(window)) {
+    SetPropW(window,L"WXR.CustomCaption",(HANDLE)1);
+    /* The client controls replace the entire native caption. A custom
+       client rectangle alone still lets Aero draw the old caption buttons
+       over a maximized frame. Keep the resize and system-command styles. */
+    SetWindowLongPtrW(window,GWL_STYLE,GetWindowLongPtrW(window,GWL_STYLE)&~WS_CAPTION);
+  } else {
+    if (RemovePropW(window,L"WXR.CustomCaption"))
+      SetWindowLongPtrW(window,GWL_STYLE,GetWindowLongPtrW(window,GWL_STYLE)|WS_CAPTION);
+    sh_cap_layout(window,FALSE);
+  }
   if (attr) attr(window,1,options,sizeof options);
   if (extended) SetPropW(window,L"WXR.NativeCaptionOverlay",(HANDLE)1);
   else RemovePropW(window,L"WXR.NativeCaptionOverlay");
@@ -926,6 +987,8 @@ static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     if (host && msg == WM_DESTROY) { RemovePropW(h,L"WXR.CaptionHost"); RemovePropW(host,L"WXR.CoreWindow"); PostMessageW(host,WM_APP + 0x276,0,0); host = NULL; }
     if (host && msg == WM_SETTEXT) SetWindowTextW(host,(LPCWSTR)lp);
     if (host && msg == WM_NCHITTEST) {
+      /* Fallback if a region update could not be applied during resize. */
+      if (GetPropW(host,L"WXR.CustomCaption") && sh_cap_hit(host,lp)) return HTTRANSPARENT;
       LRESULT hit = SendMessageW(host,msg,wp,lp);
       if (hit != HTCLIENT) return HTTRANSPARENT;
     }
@@ -951,7 +1014,7 @@ static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
       PostMessageW(h,WM_APP + 0x274,0,0);
     if (msg == WM_NCCALCSIZE && wp) {
       RECT *bounds = (RECT *)lp;
-      if (IsZoomed(h)) {
+      if (IsZoomed(h) && !GetPropW(h,L"WXR.CustomCaption")) {
         int horizontal = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
         int vertical = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
         InflateRect(bounds,-horizontal,-vertical);
@@ -962,7 +1025,9 @@ static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     static DwmProc dwm;
     LRESULT native_result = 0;
     if (!dwm) dwm = (DwmProc)GetProcAddress(GetModuleHandleW(L"dwmapi.dll"), "DwmDefWindowProc");
-    if (dwm && dwm(h,msg,wp,lp,&native_result)) return native_result;
+    BOOL custom = GetPropW(h,L"WXR.CustomCaption") != NULL;
+    if (msg == WM_NCHITTEST && custom && sh_cap_hit(h,lp)) return HTCLIENT;
+    if (!custom && dwm && dwm(h,msg,wp,lp,&native_result)) return native_result;
     switch (msg) {
       case WM_NCPAINT: case WM_NCACTIVATE:
       case WM_NCMOUSEMOVE: case WM_NCMOUSELEAVE:
@@ -994,6 +1059,8 @@ static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
         }
       }
       hit = DefWindowProcW(h,msg,wp,lp);
+      if (custom && (hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE))
+        hit = HTCLIENT;
       if (hit == HTCLIENT || hit == HTCAPTION) {
         POINT point = {(short)LOWORD(lp),(short)HIWORD(lp)};
         ScreenToClient(h,&point);
@@ -1009,6 +1076,24 @@ static LRESULT CALLBACK sh_frame_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     if (msg == WM_EXITSIZEMOVE) { g_sh_placed = 1; sh_place_save(h); }
     else if (msg == WM_SIZE && (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) && IsWindowVisible(h) && g_sh_placed) sh_place_save(h);
     else if (msg == WM_CLOSE || msg == WM_DESTROY) sh_place_save(h); }
+  if (msg == WM_GETMINMAXINFO && ref && GetPropW(h,L"WXR.CustomCaption")) {
+    LRESULT r = DefSubclassProc(h,msg,wp,lp);
+    MINMAXINFO *mm = (MINMAXINFO *)lp;
+    MONITORINFO monitor = {sizeof monitor};
+    /* The captionless host would otherwise maximize across the taskbar. */
+    if (GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&monitor)) {
+      mm->ptMaxPosition.x = monitor.rcWork.left - monitor.rcMonitor.left;
+      mm->ptMaxPosition.y = monitor.rcWork.top - monitor.rcMonitor.top;
+      mm->ptMaxSize.x = monitor.rcWork.right - monitor.rcWork.left;
+      mm->ptMaxSize.y = monitor.rcWork.bottom - monitor.rcWork.top;
+    }
+    if (g_sh_min_w > 0 && g_sh_min_h > 0) {
+      float scale = wa_scale(h);
+      mm->ptMinTrackSize.x = (LONG)(g_sh_min_w*scale+0.5f);
+      mm->ptMinTrackSize.y = (LONG)(g_sh_min_h*scale+0.5f);
+    }
+    return r;
+  }
   if (msg == WM_GETMINMAXINFO && g_sh_min_w > 0 && g_sh_min_h > 0) {
     LRESULT r = DefSubclassProc(h, msg, wp, lp); MINMAXINFO *mm = (MINMAXINFO *)lp; float s = wa_scale(h);
     RECT rc = {0, 0, (LONG)(g_sh_min_w * s + 0.5f), (LONG)(g_sh_min_h * s + 0.5f)};
@@ -1039,6 +1124,7 @@ static HRESULT WINAPI wfa_create_core_window(void *i, void *title, void **window
       SetWindowPos(h, NULL, x, y, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
       SetWindowSubclass(h, sh_frame_subclass, 1, 0);
       if (g_wxr_on && g_sh_title_extended) sh_apply_titlebar(h,TRUE);
+      if (g_wxr_on && !GetPropW(h,L"WXR.CaptionHost")) sh_round_frame_attach(h);
       wxr_window_decorate(h);   /* name, icon, taskbar identity from the shell data (wxr sync); WXR_WINDOW_TITLE overrides the name */
       g_hosted_wnd = h;
       if (g_wxr_on) wxr_splash_create(h);   /* WXR: the manifest's splash screen until the first frame */
