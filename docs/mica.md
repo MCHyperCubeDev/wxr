@@ -14,9 +14,17 @@ The compatibility layer accepts WinUI 2 BackdropMaterial requests on UWP
 CoreWindows and DWM requests for Mica or Mica Alt. It samples the current
 desktop wallpaper, not other windows, and updates the material when the
 wallpaper changes. It does not force apps without a backdrop request to
-be transparent or replace Acrylic.
+be transparent. On a UWP window already using Mica, in-window Acrylic-style
+overlays (e.g. navigation panes and tooltips) that blur a composition
+backdrop reuse the window's wallpaper material instead of the flat effect
+tint. This is a WXR approximation, not live Acrylic blur. Standalone Acrylic,
+ordinary fills and unrelated image effects are unchanged.
 
 When Aero is active, WXR keeps the previous usable wallpaper material while
 loading a replacement. If there is no cached texture yet, it uses native
 Aero glass on DXGI targets rather than painting a solid placeholder.
 An inactive Mica window deliberately uses a solid theme color and resumes wallpaper rendering when activated. High-contrast windows continue to use the application fallback.
+
+The cached wallpaper is downsampled, blurred with three separable box
+passes, then desaturated and theme-tinted. This is not a pixel-exact
+reimplementation of the Windows 11 compositor.

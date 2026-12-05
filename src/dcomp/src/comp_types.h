@@ -102,6 +102,7 @@ void comp_register_impls_brush2(void);
 void comp_register_impls_effect(void);
 /* comp_effect.c: the solid colour an effect brush (acrylic) is drawn with; 0 = draws nothing */
 int comp_effect_brush_color(CObj *b, Col *out);
+BOOL comp_effect_blurs_backdrop(CObj *o);
 int comp_effect_layers(CObj *b, CObj **srcs, float *op, int max);          /* layered effect brush: sources bottom to top + opacities */
 int comp_effect_prop(CObj *b, const WCHAR *path, int set, float *v);       /* 'OpacityEffect.Opacity' of a layered effect brush */
 typedef struct Stop { CObj o; float offset; Col color; } Stop;

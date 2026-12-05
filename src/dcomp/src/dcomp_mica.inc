@@ -24,7 +24,8 @@ typedef struct {
 } MicaFrame;
 typedef struct {
     ID2D1Bitmap1 *bitmap[MICA_MONITORS];
-    UINT rev;
+    D2D1_RECT_F src[MICA_MONITORS], dst[MICA_MONITORS];
+    UINT visible, rev;
     int dark;
 } MicaTarget;
 static SRWLOCK mica_lock = SRWLOCK_INIT;
@@ -203,7 +204,7 @@ static void mica_reset(MicaTarget *t)
     for (i=0;i<MICA_MONITORS;i++) if(t->bitmap[i]) {
         UREL(t->bitmap[i]); t->bitmap[i]=NULL;
     }
-    t->rev=0;
+    t->visible=0; t->rev=0;
 }
 
 static int mica_enabled(void)
@@ -268,8 +269,18 @@ static UINT mica_current_rev(void)
     return rev;
 }
 
-/* Existing solid tint is drawn first. It stays visible if wallpaper is absent,
-   a monitor is outside the clip, or the texture is not yet ready. */
+/* Repeat the same wallpaper sampling within an overlay's own clip. The
+   frame's rectangles and bitmap references stay valid even if the worker
+   publishes a newer wallpaper while a frame is being rendered. */
+static void mica_draw_cached(const MicaTarget *t, ID2D1DeviceContext *dc, float opacity)
+{
+    UINT i;
+    for (i=0; i<MICA_MONITORS; ++i)
+        if (t->visible & (1u<<i))
+            DCB_DrawBitmap(dc,t->bitmap[i],&t->dst[i],opacity,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&t->src[i]);
+}
+
+/* Prepare the wallpaper for the target at this frame's desktop position. */
 static BOOL mica_draw(MicaTarget *target, ID2D1DeviceContext *dc, HWND window, HWND top,
                       UINT width, UINT height, int dark)
 {
@@ -280,7 +291,7 @@ static BOOL mica_draw(MicaTarget *target, ID2D1DeviceContext *dc, HWND window, H
     UINT i;
 
 
-    BOOL drawn=FALSE;
+    target->visible=0;
     if(!IsWindow(top) || !ClientToScreen(window,&origin)) return FALSE;
     if(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof hc,&hc,0) &&
        (hc.dwFlags&HCF_HIGHCONTRASTON)) return FALSE;
@@ -295,7 +306,6 @@ static BOOL mica_draw(MicaTarget *target, ID2D1DeviceContext *dc, HWND window, H
         for(i=0;i<mica_frame->key.count;i++) {
             MicaMonitor *m=&mica_frame->mon[i];
             wxr_mica_rectf src,dst;
-            D2D1_RECT_F s,d;
             if(!m->pixels[dark] || !wxr_mica_map(m->cache,area,&src,&dst)) continue;
             if(!target->bitmap[i]) {
                 D2D1_BITMAP_PROPERTIES1 bp;
@@ -309,12 +319,12 @@ static BOOL mica_draw(MicaTarget *target, ID2D1DeviceContext *dc, HWND window, H
                 comp_log("mica bitmap %u: %ux%u dark=%d hr=0x%08lX\n",i,m->width,m->height,dark,(unsigned long)hr);
                 if(FAILED(hr)) continue;
             }
-            s=(D2D1_RECT_F){src.left,src.top,src.right,src.bottom};
-            d=(D2D1_RECT_F){dst.left,dst.top,dst.right,dst.bottom};
-            DCB_DrawBitmap(dc,target->bitmap[i],&d,1.0f,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&s);
-            drawn=TRUE;
+            target->src[i]=(D2D1_RECT_F){src.left,src.top,src.right,src.bottom};
+            target->dst[i]=(D2D1_RECT_F){dst.left,dst.top,dst.right,dst.bottom};
+            target->visible |= 1u<<i;
         }
     }
     ReleaseSRWLockShared(&mica_lock);
-    return drawn;
+    mica_draw_cached(target, dc, 1.0f);
+    return target->visible != 0;
 }

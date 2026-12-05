@@ -11,6 +11,7 @@
 struct DTarget {
     CObj o; MicaTarget mica; BOOL mica_timer, mica_glass, mica_inactive; COLORREF mica_inactive_rgb; HWND hwnd; BOOL topmost; Visual *root; WNDPROC oldproc; BOOL subclassed; BOOL root_explicit;
     IDXGISwapChain1 *sc; ID2D1DeviceContext *rt; ID2D1Bitmap1 *back; ID2D1SolidColorBrush *solid; UINT w, h; BOOL timer; BOOL in_paint; CView dct; double last_present_ms;
+    ID2D1DeviceContext *mica_overlay_dc; int mica_overlay_dark;
     BOOL popup; RECT blur; float blurrad;   /* popups: per-pixel alpha; the Aero blur region now set */
     ID3D11Texture2D *gtex, *gstage; HDC gdc; HBITMAP gdib; HGDIOBJ gold; void *gbits;   /* GDI fallback (no swap chain): see gdi_create */
     int bd; D2D1_RECT_F bdbox, clipbox; float bdrad, cliprad;   /* while drawing: inside the system backdrop; its device box this frame; the clips' box/radius */
@@ -441,6 +442,46 @@ static void draw_brush_rect(DTarget *t, CObj *b, float w, float h, float opacity
       else if (b->cls == CLS_CompositionSurfaceBrush && ((SBrush *)b)->surface && ((SBrush *)b)->surface->cls == CLS_CompositionVisualSurface) PF_T1(ms_vissurf);
       else if (b->cls == CLS_CompositionSurfaceBrush) PF_T1(ms_surf); else g_pf.depth--; }
 }
+/* Only at the screen target of an opt-in UWP Mica window. Resample the
+   same cached wallpaper at desktop coordinates instead of drawing the
+   Acrylic graph's flattened opaque tint over the window. Existing visual
+   clips (e.g. rounded flyout corners) and brush opacity still apply. */
+static BOOL draw_mica_overlay(DTarget *t, CObj *b, float w, float h, float opacity)
+{
+    D2D1_MATRIX_3X2_F world, id = id_matrix();
+    D2D1_RECT_F box = {0, 0, w, h};
+    ID2D1DeviceContext *dc = t->rt;
+    BOOL drawn;
+    if (!t->mica_overlay_dc || dc != t->mica_overlay_dc ||
+        !comp_effect_blurs_backdrop(b)) return FALSE;
+
+    DCB_(GetTransform, dc, &world);
+    /* An axis-aligned clip would overdraw a rotated or sheared brush. */
+    if (world._12 != 0.0f || world._21 != 0.0f) return FALSE;
+    drawn = !t->mica_inactive && t->mica.visible;
+    if (drawn) {
+        float v = t->mica_overlay_dark ? 0.32f : 1.0f;
+        const float amount = 0.22f;
+        D2D1_COLOR_F tint = {v, v, v, opacity * amount};
+        /* Composite the wallpaper and tint at the visual's opacity as a
+           unit, without allocating an intermediate bitmap. */
+        DCB_PushAxisAlignedClip(dc, &box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        DCB_SetTransform(dc, &id);
+        mica_draw_cached(&t->mica, dc, (opacity * (1.0f - amount)) / (1.0f - tint.a));
+        DCB_PopAxisAlignedClip(dc);
+        DCB_SetTransform(dc, &world);
+        ID2D1SolidColorBrush_SetColor(t->solid, &tint);
+    } else {
+        float v = t->mica_overlay_dark ? 0.14f : 0.97f;
+        D2D1_COLOR_F fallback = {v, v, v, opacity * (t->mica_glass ? MAIN_TINT : 1.0f)};
+        ID2D1SolidColorBrush_SetColor(t->solid, &fallback);
+    }
+    DCB_FillRectangle(dc, &box, (ID2D1Brush *)t->solid);
+    { static LONG once;
+      if (!InterlockedExchange(&once, 1))
+          comp_log("mica UWP overlay: blurred backdrop brush on %p\n", (void *)t->hwnd); }
+    return TRUE;
+}
 static void draw_brush_rect_(DTarget *t, CObj *b, float w, float h, float opacity)
 {
     D2D1_RECT_F rc; int tmp; ID2D1Brush *br;
@@ -450,6 +491,7 @@ static void draw_brush_rect_(DTarget *t, CObj *b, float w, float h, float opacit
         if (sb->surface && sb->surface->cls == CLS_CompositionVisualSurface) { g_pf.vissurfs++; draw_vissurf(t, sb, w, h, opacity); return; }
         g_pf.surfdraws++; comp_surface_draw(t->rt, sb, w, h, opacity); return; }
     if (w <= 0 || h <= 0) return;
+    if (draw_mica_overlay(t, b, w, h, opacity)) return;
     { UINT32 m; CObj *s[1]; if (b->cls == CLS_CompositionEffectBrush && comp_effect_composite(b, &m, s, 1) > 0) { g_pf.composites++; draw_composite(t, b, w, h, opacity); return; } }
     { CObj *ls[8]; float lo[8]; int k, nl = b->cls == CLS_CompositionEffectBrush ? comp_effect_layers(b, ls, lo, 8) : 0;   /* layered effect brush: its sources, bottom to top */
       if (nl > 0) {
@@ -749,7 +791,7 @@ static void draw_scene(DTarget *t, ID2D1DeviceContext *dc, UINT w, UINT h)
                      (comp_brush_uses_wallpaper(system_brush, 10) ||
                       GetPropW(system_window, PROP_MICA_REQUEST));
     ID2D1DeviceContext *save = t->rt; t->rt = dc;
-    t->mica_glass = FALSE; t->mica_inactive = FALSE;                                         /* the draw helpers use t->rt */
+    t->mica_overlay_dc = NULL; t->mica_glass = FALSE; t->mica_inactive = FALSE;                                         /* the draw helpers use t->rt */
     t->cull.left = 0; t->cull.top = 0; t->cull.right = (float)w; t->cull.bottom = (float)h;
     t->clipbox = t->cull; t->bd = 0; t->cliprad = 0; t->bdrad = 0; memset(&t->bdbox, 0, sizeof t->bdbox);
     DCB_SetTransform(dc, &id); DCB_Clear(dc, &clear);
@@ -789,6 +831,7 @@ static void draw_scene(DTarget *t, ID2D1DeviceContext *dc, UINT w, UINT h)
             BOOL drawn=use_mica && !inactive && mica_draw(&t->mica, dc, t->hwnd, top, w, h, dark);
             BOOL glass=use_mica && !inactive && !drawn && t->sc && mica_aero_active();
             t->mica_glass=glass; t->mica_inactive=inactive;
+            if (uwp) { t->mica_overlay_dc = dc; t->mica_overlay_dark = dark; }
             if(!drawn && !glass) {
                 BYTE v=dark ? 0x20 : 0xF3;
                 D2D1_COLOR_F k={v/255.0f,v/255.0f,v/255.0f,inactive ? 1.0f : MAIN_TINT};
@@ -805,7 +848,7 @@ static void draw_scene(DTarget *t, ID2D1DeviceContext *dc, UINT w, UINT h)
     draw_scene_under(t, dc); DCB_SetTransform(dc, &id);
     if (!root && !t->root_explicit) root = pick_root(t);
     if (root) draw_visual(t, root, (float)w, (float)h, m, 1.0f);
-    t->rt = save;
+    t->mica_overlay_dc = NULL; t->rt = save;
 }
 /* render diagnostics: tree statistics (visuals, sprites with a brush, brush classes) */
 static void tree_stats(Visual *v, int *nv, int *nspr, int *nbrush, int *nsurf, int *nhidden)
