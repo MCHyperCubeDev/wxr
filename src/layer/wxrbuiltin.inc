@@ -66,12 +66,8 @@ static HRESULT WINAPI ui_color_value(void *instance, int kind, BYTE *color) {
   if (kind >= 2 && kind <= 8 && SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0)
       && !(contrast.dwFlags & HCF_HIGHCONTRASTON) && (module = GetModuleHandleW(L"dwmapi.dll"))
       && (read_glass = (ReadGlass)GetProcAddress(module, "DwmGetColorizationColor")) && SUCCEEDED(read_glass(&glass, &opaque))) {
-    int shade = kind - 5;
-    color[0] = 255;
-    for (int channel = 0; channel < 3; channel++) {
-      int value = (glass >> (16 - channel * 8)) & 255;
-      color[channel+1] = (BYTE)(shade < 0 ? value + value * shade / 6 : value + (255-value) * shade / 6);
-    }
+    DWORD shade = wxr_accent_shade(RGB((glass >> 16) & 255, (glass >> 8) & 255, glass & 255), kind - 5);
+    color[0] = 255; color[1] = GetRValue(shade); color[2] = GetGValue(shade); color[3] = GetBValue(shade);
     return S_OK;
   }
   return original_ui_color(instance, kind, color);
