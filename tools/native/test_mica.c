@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const wxr_mica_style neutral = {{0,0,0},0,255};
+static const wxr_mica_style neutral = {{0,0,0},0,255,0};
 static const wxr_mica_bgr base = {8,14,22};
 
 static void basic(void)
@@ -38,12 +38,41 @@ static void basic(void)
     assert(wxr_mica_texture(c,wxr_mica_style_default(0,1),&cached) == WXR_MICA_REBUILT);
     assert(cached.bgra[0] < 243 && cached.bgra[0] > 100);
     assert(wxr_mica_texture(c,wxr_mica_style_default(1,1),&cached) == WXR_MICA_REBUILT);
-    assert(cached.bgra[0] < 100 && cached.bgra[0] > 32);
+    assert(cached.bgra[0] < 32 && cached.bgra[2] > 32);
     assert(wxr_mica_texture(c,wxr_mica_style_default(1,0),&cached) == WXR_MICA_REBUILT);
     assert(cached.bgra[0] == 32 && cached.bgra[1] == 32 && cached.bgra[2] == 32);
     assert(wxr_mica_update(c,NULL,0,mon,WXR_MICA_STRETCH,base,0) == WXR_MICA_REBUILT);
     assert(wxr_mica_texture(c,neutral,&cached) == WXR_MICA_REBUILT);
     assert(cached.bgra[0] == 8 && cached.bgra[1] == 14 && cached.bgra[2] == 22);
+    wxr_mica_destroy(c);
+}
+
+static void material_tones(void)
+{
+    static const uint8_t colors[3][4] = {{255,0,0,0}, {127,127,127,127}, {0,0,255,255}};
+    uint8_t pixels[36];
+    wxr_mica_rect rect = {0,0,9,1};
+    wxr_mica_image im = {pixels,9,1,36,sizeof pixels}, tex;
+    wxr_mica_cache *c = wxr_mica_create();
+    int dark, i;
+    for (i=0; i<9; ++i) memcpy(pixels+4*i,colors[i/3],4);
+    assert(c && wxr_mica_update(c,&im,1,rect,WXR_MICA_STRETCH,base,0) == WXR_MICA_REBUILT);
+    for (dark=0; dark<2; ++dark) {
+        wxr_mica_style s = wxr_mica_style_default(dark,1);
+        uint8_t v = dark ? 32 : 243;
+        const uint8_t *blue, *gray, *red;
+        assert(wxr_mica_texture(c,s,&tex) == WXR_MICA_REBUILT);
+        assert(wxr_mica_texture(c,s,&tex) == WXR_MICA_UNCHANGED);
+        blue=tex.bgra+4; gray=tex.bgra+16; red=tex.bgra+28;
+        assert(blue[0] > v && blue[2] < v);
+        assert(gray[0] == v && gray[1] == v && gray[2] == v);
+        assert(red[2] > v && red[0] < v);
+        assert(blue[3] == 255 && gray[3] == 255 && red[3] == 255);
+        assert(wxr_mica_texture(c,wxr_mica_style_default(dark,0),&tex) == WXR_MICA_REBUILT);
+        for (i=0; i<36; ++i) assert(tex.bgra[i] == (i%4==3 ? 255 : v));
+    }
+    assert(wxr_mica_texture(c,neutral,&tex) == WXR_MICA_REBUILT);
+    assert(tex.bgra[0] == 255 && tex.bgra[2] == 0);
     wxr_mica_destroy(c);
 }
 
@@ -136,6 +165,7 @@ static void blur_matches_reference(void)
 int main(void)
 {
     basic();
+    material_tones();
     layouts_and_coordinates();
     blur_matches_reference();
     puts("PASS: cache, style, alpha, five layouts, monitor mapping, bounds, 100 blur oracles");

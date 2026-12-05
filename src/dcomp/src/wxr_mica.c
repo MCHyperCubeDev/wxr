@@ -41,8 +41,9 @@ wxr_mica_style wxr_mica_style_default(int dark, int active)
 {
     wxr_mica_style style;
     style.tint.b = style.tint.g = style.tint.r = (uint8_t)(dark ? 32 : 243);
-    style.tint_opacity = (uint8_t)(active ? (dark ? 204 : 211) : 255);
-    style.saturation = 185;
+    style.tint_opacity = (uint8_t)(active ? (dark ? 204 : 128) : 255);
+    style.saturation = 255;
+    style.luminosity_blend = 1;
     return style;
 }
 
@@ -237,6 +238,33 @@ static uint8_t lerp8(unsigned a, unsigned b, unsigned t)
     return (uint8_t)((a * (255 - t) + b * t + 127) / 255);
 }
 
+/* Non-separable luminosity blend: keep hue, set luminance, then shrink
+   chroma towards that luminance just enough to fit the RGB gamut.
+   See W3C Compositing and Blending Level 1 (Luminosity / ClipColor).
+   A second step blends the tint at the chosen opacity. */
+static float mica_lum(float b, float g, float r)
+{
+    return (11.0f*b + 59.0f*g + 30.0f*r) * 0.01f;
+}
+
+static void mica_luminosity_pixel(const uint8_t *p, uint8_t *q, wxr_mica_style s, float level)
+{
+    float y = mica_lum(p[0],p[1],p[2]), alpha = s.tint_opacity / 255.0f;
+    float d[3] = {p[0]-y, p[1]-y, p[2]-y}, scale = 1.0f;
+    const uint8_t tint[3] = {s.tint.b,s.tint.g,s.tint.r};
+    int k;
+    for (k=0; k<3; ++k) {
+        float bound = 1.0f;
+        if (d[k] < -level) bound = -level/d[k];
+        else if (d[k] > 255.0f-level) bound = (255.0f-level)/d[k];
+        if (bound < scale) scale = bound;
+    }
+    for (k=0; k<3; ++k) {
+        float v = (level+d[k]*scale)*(1.0f-alpha) + tint[k]*alpha;
+        q[k] = (uint8_t)((v < 0 ? 0 : v > 255 ? 255 : v) + 0.5f);
+    }
+}
+
 int wxr_mica_texture(wxr_mica_cache *c, wxr_mica_style s, wxr_mica_image *out)
 {
     size_t i, bytes;
@@ -244,15 +272,21 @@ int wxr_mica_texture(wxr_mica_cache *c, wxr_mica_style s, wxr_mica_image *out)
     if (!c || !c->blurred || !out) return WXR_MICA_ERROR;
     bytes = (size_t)c->width * c->height * 4;
     changed = !c->has_style || !same_color(c->style.tint, s.tint) ||
-        c->style.saturation != s.saturation || c->style.tint_opacity != s.tint_opacity;
+        c->style.saturation != s.saturation || c->style.tint_opacity != s.tint_opacity ||
+        c->style.luminosity_blend != s.luminosity_blend;
     if (changed) {
+        float level = mica_lum(s.tint.b,s.tint.g,s.tint.r);
         for (i = 0; i < bytes; i += 4) {
             const uint8_t *p = c->blurred + i;
             uint8_t *q = c->texture + i;
-            unsigned y = (19u * p[0] + 183u * p[1] + 54u * p[2] + 128) >> 8;
-            q[0] = lerp8(lerp8(y, p[0], s.saturation), s.tint.b, s.tint_opacity);
-            q[1] = lerp8(lerp8(y, p[1], s.saturation), s.tint.g, s.tint_opacity);
-            q[2] = lerp8(lerp8(y, p[2], s.saturation), s.tint.r, s.tint_opacity);
+            if (s.luminosity_blend) {
+                mica_luminosity_pixel(p,q,s,level);
+            } else {
+                unsigned y = (19u * p[0] + 183u * p[1] + 54u * p[2] + 128) >> 8;
+                q[0] = lerp8(lerp8(y, p[0], s.saturation), s.tint.b, s.tint_opacity);
+                q[1] = lerp8(lerp8(y, p[1], s.saturation), s.tint.g, s.tint_opacity);
+                q[2] = lerp8(lerp8(y, p[2], s.saturation), s.tint.r, s.tint_opacity);
+            }
             q[3] = 255;
         }
         c->style = s;

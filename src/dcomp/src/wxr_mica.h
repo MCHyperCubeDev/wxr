@@ -19,7 +19,8 @@ typedef enum {
 typedef struct wxr_mica_cache wxr_mica_cache;
 typedef struct {
     wxr_mica_bgr tint;
-    uint8_t tint_opacity, saturation; /* 0..255; 255 preserves source saturation */
+    uint8_t tint_opacity, saturation; /* 0..255; saturation applies to linear mode */
+    uint8_t luminosity_blend; /* shift luminance before tinting */
 } wxr_mica_style;
 
 enum {
