@@ -95,7 +95,8 @@ typedef struct VisualColl { CObj o; Container *owner; } VisualColl;
 /* ---- brushes / clips / shapes ---- */
 typedef struct ColorBrush { CObj o; Col color; } ColorBrush;
 /* comp_brush2.c: XAML 19041 draws glyph runs and button faces/borders as MaskBrush(Source, Mask = surface or NineGrid) */
-typedef struct MaskB { CObj o; CObj *src, *mask; } MaskB;
+typedef struct MaskB { CObj o; CObj *src, *mask;
+    IUnknown *cbmp; void *cowner; BYTE ckey[96]; } MaskB;   /* dcomp_render.c: the mask last rendered offscreen (ID2D1Bitmap), its D2D device and what it showed */
 typedef struct NineG { CObj o; CObj *src; float l, t, r, b, ls, ts, rs, bs; boolean hollow; } NineG;
 void comp_register_impls_brush2(void);
 void comp_register_impls_effect(void);
@@ -142,6 +143,7 @@ typedef struct VisSurf { CObj o; CObj *src; V2 offset, size; CView partner; V2 r
 int comp_effect_composite(CObj *b, UINT32 *mode, CObj **srcs, int max);   /* number of sources (0 = not such a brush) */
 void comp_surface_draw(void *rt, SBrush *b, float w, float h, float opacity);                                   /* DrawBitmap into the sprite rect (0,0,w,h) */
 void *comp_surface_make_brush(void *rt, SBrush *b, float x, float y, float w, float h, float opacity);         /* ID2D1BitmapBrush (Release it) or NULL */
+int comp_surface_stamp(SBrush *b, void **surf, LONG *version);                                               /* 1 + surface and its version, or 0 */
 void *comp_surface_bitmap(SBrush *b, int *w, int *h);                                                       /* ID2D1Bitmap1 (not AddRef'd) or NULL */
 int comp_surface_census(SBrush *b, int *valid, LONG *version);                                              /* diagnostics: pixels with alpha != 0, -1 if unknown */
 HRESULT comp_compositor_interop_qi(CObj *o, REFIID r, void **p);
