@@ -88,7 +88,7 @@ static HRESULT bind_backbuffer(DTarget *t)
     return hr;
 }
 /* frame cost counters (WXR_PERFLOG=1: one line per 30 frames): what a frame drew and where its time went */
-static struct { LONG visuals, culled, sprites, masks, offscreens, layers, shapes, vissurfs, composites, surfdraws; double ms_mask, ms_vissurf, ms_comp, ms_surf, ms_shape; int depth; } g_pf;
+static struct { LONG visuals, culled, sprites, masks, maskhits, offscreens, layers, shapes, vissurfs, composites, surfdraws; double ms_mask, ms_vissurf, ms_comp, ms_surf, ms_shape; int depth; } g_pf;
 #define PF_T0 LARGE_INTEGER pf0_; int pfd_ = g_pf.depth++; QueryPerformanceCounter(&pf0_)
 #define PF_T1(field) do { LARGE_INTEGER pf1_; g_pf.depth--; if (!pfd_) { QueryPerformanceCounter(&pf1_); g_pf.field += pf_ms(pf0_, pf1_); } } while (0)   /* outermost timed section only: nested ones are part of it */
 static double pf_ms(LARGE_INTEGER a, LARGE_INTEGER b) { static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f); return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart; }
@@ -268,10 +268,28 @@ static void draw_ninegrid(DTarget *t, NineG *n, float w, float h, float opacity)
 }
 /* MaskBrush over (0,0,w,h): the mask brush is rendered into an offscreen target whose alpha becomes the layer's opacity brush, then the source
    brush fills the box inside that layer. XAML 19041 uses it for glyph runs (Mask = A8 surface) and rounded button faces/borders (Mask = NineGrid) */
+/* Mask cache: a NineGrid mask (every rounded button face / border) used to be rendered into a new compatible render target on every
+   frame. Its picture depends only on the box size and the nine-grid's state, so the last one is kept on the MaskBrush and reused while
+   that state (insets, scales, hollow, source colour or source surface + version) is unchanged. Other masks are rendered every frame. */
+typedef struct MaskKey { float w, h, l, t, r, b, ls, ts, rs, bs; int hollow; CObj *ng, *src; void *surf; LONG ver; Col col; } MaskKey;
+typedef char mask_key_fits_[sizeof(MaskKey) <= sizeof(((MaskB *)0)->ckey) ? 1 : -1];
+static int mask_key(MaskB *m, float w, float h, MaskKey *k)
+{
+    NineG *n;
+    memset(k, 0, sizeof *k);   /* padding too: keys are compared with memcmp */
+    if (!m->mask || m->mask->cls != CLS_CompositionNineGridBrush) return 0;
+    n = (NineG *)m->mask; k->w = w; k->h = h; k->l = n->l; k->t = n->t; k->r = n->r; k->b = n->b; k->ls = n->ls; k->ts = n->ts; k->rs = n->rs; k->bs = n->bs;
+    k->hollow = n->hollow ? 1 : 0; k->ng = &n->o; k->src = n->src;
+    if (!n->src) return 1;
+    if (n->src->cls == CLS_CompositionColorBrush) { k->col = ((ColorBrush *)n->src)->color; return 1; }
+    if (n->src->cls == CLS_CompositionSurfaceBrush) return comp_surface_stamp((SBrush *)n->src, &k->surf, &k->ver);
+    return 0;
+}
 static void draw_masked(DTarget *t, MaskB *m, float w, float h, float opacity)
 {
     ID2D1DeviceContext *rt = t->rt, *mdc = NULL; ID2D1BitmapRenderTarget *brt = NULL; ID2D1Bitmap *mb = NULL; ID2D1BitmapBrush *ob = NULL; ID2D1Layer *layer = NULL;
     D2D1_SIZE_U px; D2D1_SIZE_F sz; D2D1_LAYER_PARAMETERS lp; D2D1_COLOR_F clear = { 0, 0, 0, 0 }; D2D1_MATRIX_3X2_F id = id_matrix(); D2D1_BITMAP_BRUSH_PROPERTIES bbp;
+    MaskKey key; int cacheable; DcDev *dev = dc_dev();
     if (!m->src || w < 1 || h < 1) return;
     g_pf.masks++;
     if (!m->mask) { draw_brush_rect(t, m->src, w, h, opacity); return; }
@@ -281,20 +299,27 @@ static void draw_masked(DTarget *t, MaskB *m, float w, float h, float opacity)
         ob = (ID2D1BitmapBrush *)comp_surface_make_brush(rt, (SBrush *)m->mask, 0, 0, w, h, 1.0f); if (!ob) return;
         goto layer;
     }
-    px.width = (UINT32)ceilf(w); px.height = (UINT32)ceilf(h); sz.width = (float)px.width; sz.height = (float)px.height;
-    if (FAILED(DCB_(CreateCompatibleRenderTarget, rt, &sz, &px, NULL, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &brt))) return;
-    if (SUCCEEDED(((IUnknown *)brt)->lpVtbl->QueryInterface((IUnknown *)brt, &IID_ID2D1DeviceContext, (void **)&mdc))) {
-        t->rt = mdc; DCB_BeginDraw(mdc); DCB_SetTransform(mdc, &id); DCB_Clear(mdc, &clear);
-        draw_brush_rect(t, m->mask, w, h, 1.0f);
-        DCB_EndDraw(mdc, NULL, NULL); t->rt = rt;
-        brt->lpVtbl->GetBitmap(brt, &mb);
+    cacheable = dev && dev->d2d && mask_key(m, w, h, &key);
+    if (cacheable && m->cbmp && m->cowner == (void *)dev->d2d && !memcmp(m->ckey, &key, sizeof key)) {
+        mb = (ID2D1Bitmap *)m->cbmp; m->cbmp->lpVtbl->AddRef(m->cbmp); g_pf.maskhits++; }
+    else {
+        if (m->cbmp) { m->cbmp->lpVtbl->Release(m->cbmp); m->cbmp = NULL; }
+        px.width = (UINT32)ceilf(w); px.height = (UINT32)ceilf(h); sz.width = (float)px.width; sz.height = (float)px.height;
+        if (FAILED(DCB_(CreateCompatibleRenderTarget, rt, &sz, &px, NULL, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &brt))) return;
+        if (SUCCEEDED(((IUnknown *)brt)->lpVtbl->QueryInterface((IUnknown *)brt, &IID_ID2D1DeviceContext, (void **)&mdc))) {
+            HRESULT ehr; t->rt = mdc; DCB_BeginDraw(mdc); DCB_SetTransform(mdc, &id); DCB_Clear(mdc, &clear);
+            draw_brush_rect(t, m->mask, w, h, 1.0f);
+            ehr = DCB_EndDraw(mdc, NULL, NULL); t->rt = rt;
+            brt->lpVtbl->GetBitmap(brt, &mb);
+            if (mb && cacheable && SUCCEEDED(ehr)) { m->cbmp = (IUnknown *)mb; m->cbmp->lpVtbl->AddRef(m->cbmp); m->cowner = (void *)dev->d2d; memcpy(m->ckey, &key, sizeof key); }
+        }
     }
     if (mb) DCB_(CreateBitmapBrush, rt, mb, &bbp, NULL, &ob);
 layer:
-    if (ob && SUCCEEDED(DCB_CreateLayer(rt, NULL, &layer))) {
+    if (ob) {   /* NULL layer: managed by Direct2D (D2D 1.1) */
         lp.contentBounds.left = 0; lp.contentBounds.top = 0; lp.contentBounds.right = w; lp.contentBounds.bottom = h; lp.geometricMask = NULL;
         lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE; lp.maskTransform = id; lp.opacity = 1.0f; lp.opacityBrush = (ID2D1Brush *)ob; lp.layerOptions = D2D1_LAYER_OPTIONS_NONE;
-        DCB_PushLayer(rt, &lp, layer); draw_brush_rect(t, m->src, w, h, opacity); DCB_PopLayer(rt);
+        DCB_PushLayer(rt, &lp, (ID2D1Layer *)NULL); draw_brush_rect(t, m->src, w, h, opacity); DCB_PopLayer(rt);
     }
     if (layer) ID2D1Layer_Release(layer); if (ob) ((IUnknown *)ob)->lpVtbl->Release((IUnknown *)ob); if (mb) ((IUnknown *)mb)->lpVtbl->Release((IUnknown *)mb);
     if (mdc) ((IUnknown *)mdc)->lpVtbl->Release((IUnknown *)mdc); if (brt) ((IUnknown *)brt)->lpVtbl->Release((IUnknown *)brt);
@@ -364,8 +389,8 @@ static void draw_composite(DTarget *t, CObj *b, float w, float h, float opacity)
         FX(fx, 9, HRESULT (STDMETHODCALLTYPE *)(void *, UINT32, D2D1_PROPERTY_TYPE, const BYTE *, UINT32))(fx, D2D1_COMPOSITE_PROP_MODE_, D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&mode, sizeof mode);
         FX(fx, 18, void (STDMETHODCALLTYPE *)(void *, ID2D1Image **))(fx, &img);
         if (img) {
-            int lay = opacity < 0.999f && SUCCEEDED(DCB_CreateLayer(rt, NULL, &layer));
-            if (lay) DCB_PushLayer(rt, &lp, layer);
+            int lay = opacity < 0.999f;
+            if (lay) DCB_PushLayer(rt, &lp, (ID2D1Layer *)NULL);
             rt->lpVtbl->DrawImage(rt, img, NULL, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             if (lay) DCB_PopLayer(rt);
             ((IUnknown *)img)->lpVtbl->Release((IUnknown *)img);
@@ -375,8 +400,8 @@ static void draw_composite(DTarget *t, CObj *b, float w, float h, float opacity)
         ID2D1BitmapBrush *ob = NULL; D2D1_BITMAP_BRUSH_PROPERTIES bbp; ID2D1Bitmap *pic = mode == 3 ? bm[0] : bm[1], *msk = mode == 3 ? bm[1] : bm[0]; D2D1_RECT_F d;
         static LONG warned; if (!InterlockedExchange(&warned, 1)) comp_log("render: no D2D effects - Composite drawn with an opacity layer (DestinationIn/SourceIn only)\n");
         bbp.extendModeX = D2D1_EXTEND_MODE_CLAMP; bbp.extendModeY = D2D1_EXTEND_MODE_CLAMP; bbp.interpolationMode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
-        if (SUCCEEDED(DCB_(CreateBitmapBrush, rt, msk, &bbp, NULL, &ob)) && SUCCEEDED(DCB_CreateLayer(rt, NULL, &layer))) {
-            lp.opacityBrush = (ID2D1Brush *)ob; DCB_PushLayer(rt, &lp, layer);
+        if (SUCCEEDED(DCB_(CreateBitmapBrush, rt, msk, &bbp, NULL, &ob))) {
+            lp.opacityBrush = (ID2D1Brush *)ob; DCB_PushLayer(rt, &lp, (ID2D1Layer *)NULL);
             d.left = 0; d.top = 0; d.right = ceilf(w); d.bottom = ceilf(h); DCB_DrawBitmap(rt, pic, &d, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
             DCB_PopLayer(rt); }
         if (ob) ((IUnknown *)ob)->lpVtbl->Release((IUnknown *)ob);
@@ -521,11 +546,11 @@ static int push_clip(DTarget *t, Visual *v, Mat world, float ew, float eh, ID2D1
     if (!g || !f) { if (g) ID2D1Geometry_Release(g); return 0; }
     { ID2D1TransformedGeometry *tg = NULL; D2D1_LAYER_PARAMETERS lp;
       /* pre-transform the mask into device space: unambiguous whatever the render target's transform semantics are */
-      if (FAILED(ID2D1Factory_CreateTransformedGeometry(f, g, &wm, &tg)) || FAILED(DCB_CreateLayer(rt, NULL, layer))) { ID2D1Geometry_Release(g); if (tg) ID2D1TransformedGeometry_Release(tg); return 0; }
+      if (FAILED(ID2D1Factory_CreateTransformedGeometry(f, g, &wm, &tg))) { ID2D1Geometry_Release(g); if (tg) ID2D1TransformedGeometry_Release(tg); return 0; }
       ID2D1Geometry_Release(g); *geo = (ID2D1Geometry *)tg; DCB_SetTransform(rt, &id);
       lp.contentBounds.left = -FLT_MAX; lp.contentBounds.top = -FLT_MAX; lp.contentBounds.right = FLT_MAX; lp.contentBounds.bottom = FLT_MAX;
       lp.geometricMask = *geo; lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE; lp.maskTransform = id; lp.opacity = 1.0f; lp.opacityBrush = NULL; lp.layerOptions = D2D1_LAYER_OPTIONS_NONE;
-      DCB_PushLayer(rt, &lp, *layer); g_pf.layers++; }
+      DCB_PushLayer(rt, &lp, (ID2D1Layer *)NULL); g_pf.layers++; }   /* D2D 1.1: a NULL layer is managed (pooled) by Direct2D itself, no layer object per clip per frame */
     return 2;
 }
 
@@ -626,11 +651,22 @@ static void draw_visual(DTarget *t, Visual *v, float pw, float ph, Mat pm, float
     t->cull = cull0; t->clipbox = clip0; t->bd = bd0; t->cliprad = crad0;
 }
 
+/* Win7's clock interrupt runs at 15.6 ms by default and USER timers fire on its ticks: a 16 ms SetTimer came every second tick (31 ms),
+   so animations ran at about 32 frames a second. While any target animates the system timer resolution is raised to 1 ms (winmm
+   timeBeginPeriod, loaded on demand) so the frame timer fires every 16 ms; it goes back when the last animating target stops. */
+static volatile LONG g_dc_ntimers;
+static void frame_timer_resolution(BOOL on)
+{
+    typedef UINT (WINAPI *TP)(UINT); static TP begin, end; static LONG looked;
+    if (!InterlockedExchange(&looked, 1)) { HMODULE m = LoadLibraryW(L"winmm.dll"); if (m) { begin = (TP)GetProcAddress(m, "timeBeginPeriod"); end = (TP)GetProcAddress(m, "timeEndPeriod"); } }
+    if (on) { if (InterlockedIncrement(&g_dc_ntimers) == 1 && begin) begin(1); }
+    else { if (InterlockedDecrement(&g_dc_ntimers) == 0 && end) end(1); }
+}
 static void ensure_timer(DTarget *t, BOOL want)
 {
     if (!t->hwnd) return;
-    if (want && !t->timer) { SetTimer(t->hwnd, TIMER_ID, FRAME_MS, NULL); t->timer = TRUE; }
-    else if (!want && t->timer) { KillTimer(t->hwnd, TIMER_ID); t->timer = FALSE; }
+    if (want && !t->timer) { SetTimer(t->hwnd, TIMER_ID, FRAME_MS, NULL); t->timer = TRUE; frame_timer_resolution(TRUE); }
+    else if (!want && t->timer) { KillTimer(t->hwnd, TIMER_ID); t->timer = FALSE; frame_timer_resolution(FALSE); }
 }
 
 /* ---- registry of interop visuals: used to pick a root when the client never calls SetRoot ---- */
@@ -779,6 +815,7 @@ static void tree_dump(FILE *f, Visual *v, int depth)
 /* a render request (renders are driven by WM_PAINT) */
 static void dc_request_paint(HWND h) { InvalidateRect(h, NULL, FALSE); }
 void dc_dev_lock(int on);   /* dcomp_obj.c: the rendering device's D3D lock, held across a frame */
+volatile LONG g_dc_frame;   /* frames drawn (any target): per-frame work done once (dcomp_surface.c client-device flush) */
 static void target_render(DTarget *t)
 {
     Compositor *c = (Compositor *)t->o.comp; HRESULT hr; static LONG nrender; HWND cover;
@@ -813,7 +850,7 @@ static void target_render(DTarget *t)
     cover = covering_sibling(t);
     EnterCriticalSection(&g_dc_lock);
     { LARGE_INTEGER q0, q1, q2, q3, q4; memset(&g_pf, 0, sizeof g_pf); QueryPerformanceCounter(&q0);
-    c->rendering++; c->dc_pending = 0; comp_tick(&c->o);
+    c->rendering++; c->dc_pending = 0; comp_tick(&c->o); InterlockedIncrement(&g_dc_frame);
     QueryPerformanceCounter(&q1);
     /* the device lock covers the D3D work only (draw .. Present), after g_dc_lock (lock order) and after comp_tick: callbacks run from the
        tick can wait for the lifted compositor's thread, which needs this lock (Notepad 11 hung once its input ran on the UI thread) */
@@ -825,8 +862,8 @@ static void target_render(DTarget *t)
     QueryPerformanceCounter(&q3);
     if (perflog()) { static double st, sd, se, sp; static LONG nf; static LARGE_INTEGER last, win0; double gap = last.QuadPart ? pf_ms(last, q0) : 0; (void)gap; (void)q4;
         if (!nf) win0 = q0; st += pf_ms(q0, q1); sd += pf_ms(q1, q2); se += pf_ms(q2, q3); sp += t->last_present_ms; last = q0;
-        if (++nf == 30) { comp_log("perf: 30 frames in %.0f ms; per frame tick %.1f draw %.1f enddraw %.1f present %.1f ms; last frame: visuals %ld sprites %ld masks %ld (%.1f ms) vissurf %ld (%.1f) composite %ld (%.1f) surfaces %ld (%.1f) shapes %ld (%.1f) offscreens %ld layers %ld culled %ld; tick: %s\n",
-            pf_ms(win0, q3), st / 30, sd / 30, se / 30, sp / 30, g_pf.visuals, g_pf.sprites, g_pf.masks, g_pf.ms_mask, g_pf.vissurfs, g_pf.ms_vissurf, g_pf.composites, g_pf.ms_comp, g_pf.surfdraws, g_pf.ms_surf, g_pf.shapes, g_pf.ms_shape, g_pf.offscreens, g_pf.layers, g_pf.culled, g_tick_stats); nf = 0; st = sd = se = sp = 0; } }
+        if (++nf == 30) { comp_log("perf: 30 frames in %.0f ms; per frame tick %.1f draw %.1f enddraw %.1f present %.1f ms; last frame: visuals %ld sprites %ld masks %ld (%ld cached, %.1f ms) vissurf %ld (%.1f) composite %ld (%.1f) surfaces %ld (%.1f) shapes %ld (%.1f) offscreens %ld layers %ld culled %ld; tick: %s\n",
+            pf_ms(win0, q3), st / 30, sd / 30, se / 30, sp / 30, g_pf.visuals, g_pf.sprites, g_pf.masks, g_pf.maskhits, g_pf.ms_mask, g_pf.vissurfs, g_pf.ms_vissurf, g_pf.composites, g_pf.ms_comp, g_pf.surfdraws, g_pf.ms_surf, g_pf.shapes, g_pf.ms_shape, g_pf.offscreens, g_pf.layers, g_pf.culled, g_tick_stats); nf = 0; st = sd = se = sp = 0; } }
     }
     if (hr == (HRESULT)0x8899000C) release_rt(t); else if (FAILED(hr)) comp_log("EndDraw failed 0x%08lX\n", (unsigned long)hr);
     c->rendering--;
@@ -921,6 +958,7 @@ static void target_destroy(CObj *o)
     DTarget *t = (DTarget *)o;
     if (o->comp) comp_remove_target((Compositor *)o->comp, t);
     if (t->subclassed && IsWindow(t->hwnd)) { ensure_timer(t, FALSE); SetWindowLongPtrW(t->hwnd, GWLP_WNDPROC, (LONG_PTR)t->oldproc); RemovePropW(t->hwnd, PROP_TARGET); }
+    if (t->timer) { t->timer = FALSE; frame_timer_resolution(FALSE); }   /* its window went without WM_NCDESTROY reaching us */
     release_rt(t); if (t->root) comp_release(&t->root->o);
 }
 static HRESULT target_hook(DTarget *t, HWND hwnd)

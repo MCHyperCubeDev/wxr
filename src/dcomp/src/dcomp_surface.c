@@ -383,8 +383,11 @@ void comp_surface_draw(void *rtp, SBrush *b, float w, float h, float opacity)
     ID2D1DeviceContext *dc = (ID2D1DeviceContext *)rtp; DSurf *s; D2D1_RECT_F d, clip; float dx, dy, dw, dh; D2D1_INTERPOLATION_MODE im;
     sb_resolve(b);
     s = ds_of(b->surface); if (!s || !s->w || !s->h || FAILED(ds_ensure(s))) return;
-    if (s->cdev && s->ctex) { ID3D11DeviceContext *cx = NULL;   /* the client's late work (WinUI 3: D2D fills submitted after EndDraw) must reach the GPU first */
-        ID3D11Device_GetImmediateContext(s->cdev, &cx); if (cx) { ID3D11DeviceContext_Flush(cx); ID3D11DeviceContext_Release(cx); } }
+    if (s->cdev && s->ctex) {   /* the client's late work (WinUI 3: D2D fills submitted after EndDraw) must reach the GPU first: once per client
+                                   device per frame (it was flushed again for every surface drawn - every sprite of the lifted compositor) */
+        extern volatile LONG g_dc_frame; static ID3D11Device *last_dev; static LONG last_frame = -1; LONG fr = g_dc_frame;
+        if (s->cdev != last_dev || fr != last_frame) { ID3D11DeviceContext *cx = NULL; last_dev = s->cdev; last_frame = fr;
+            ID3D11Device_GetImmediateContext(s->cdev, &cx); if (cx) { ID3D11DeviceContext_Flush(cx); ID3D11DeviceContext_Release(cx); } } }
     if (w <= 0 || h <= 0) { w = (float)s->w; h = (float)s->h; }                               /* content visual without a size: natural size */
     sb_dest(b, (float)s->w, (float)s->h, w, h, &dx, &dy, &dw, &dh);
     d.left = dx; d.top = dy; d.right = dx + dw; d.bottom = dy + dh; clip.left = 0; clip.top = 0; clip.right = w; clip.bottom = h;
@@ -410,6 +413,14 @@ void *comp_surface_bitmap(SBrush *b, int *w, int *h)
     DSurf *s; if (b) sb_resolve(b);
     s = b ? ds_of(b->surface) : NULL; if (!s || !s->w || !s->h || FAILED(ds_ensure(s))) return NULL;
     *w = s->w; *h = s->h; return s->bmp;
+}
+/* what a surface brush shows, for caches of pictures made from it (dcomp_render.c mask cache): its surface and that surface's version.
+   0 when it cannot be told - no drawable surface yet, or a client-device surface (WinUI 3), whose late GPU work bumps no version */
+int comp_surface_stamp(SBrush *b, void **surf, LONG *version)
+{
+    DSurf *s; if (b) sb_resolve(b);
+    s = b ? ds_of(b->surface) : NULL; if (!s || !s->w || !s->h || s->cdev || s->drawing) return 0;
+    *surf = s; *version = s->version; return 1;
 }
 /* diagnostics (tree dump): has the surface been drawn (valid, version), and how many pixels have non-zero alpha (GPU copy to a staging texture) */
 int comp_surface_census(SBrush *b, int *valid, LONG *version)

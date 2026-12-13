@@ -6,7 +6,7 @@
 
 /* ============================ CompositionMaskBrush ============================ */
 #define MB(T) ((MaskB *)OBJ_OF(T))
-static void mb_destroy(CObj *o) { MaskB *m = (MaskB *)o; if (m->src) comp_release(m->src); if (m->mask) comp_release(m->mask); }
+static void mb_destroy(CObj *o) { MaskB *m = (MaskB *)o; if (m->src) comp_release(m->src); if (m->mask) comp_release(m->mask); if (m->cbmp) m->cbmp->lpVtbl->Release(m->cbmp); }
 HRESULT STDMETHODCALLTYPE CI_(ICompositionMaskBrush, get_Mask)(W(ICompositionMaskBrush) *This, W(ICompositionBrush) **r) { return comp_return(MB(This)->mask, &IID_(ICompositionBrush), (void **)r); }
 HRESULT STDMETHODCALLTYPE CI_(ICompositionMaskBrush, put_Mask)(W(ICompositionMaskBrush) *This, W(ICompositionBrush) *v) { comp_assign(&MB(This)->mask, v ? OBJ_OF(v) : NULL); INVALIDATE(OBJ_OF(This)); return S_OK; }
 HRESULT STDMETHODCALLTYPE CI_(ICompositionMaskBrush, get_Source)(W(ICompositionMaskBrush) *This, W(ICompositionBrush) **r) { return comp_return(MB(This)->src, &IID_(ICompositionBrush), (void **)r); }
